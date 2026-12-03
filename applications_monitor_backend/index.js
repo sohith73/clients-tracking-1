@@ -94,6 +94,7 @@ import {
   parseDeliveryQuery, buildHistoryAggregation, computeScheduled, filterScheduled, toCounts, istDayString,
   escapeRegex as escapeNotificationSearch, computeCoverage, ACTIVE_CLIENT_FILTER,
 } from './utils/notificationsLog.js';
+import { parseClientMailsQuery, loadClientMailsOverview, relayAutoReject, isClientEmail } from './utils/clientMails.js';
 import { OnboardingJobModel } from './OnboardingJobModel.js';
 import { ClientOperationsModel } from './ClientOperationsModel.js';
 import { setOtp, getOtp, deleteOtp, decrementAttempts, otpHash } from './utils/otpCache.js';
@@ -8514,6 +8515,39 @@ const getNotificationSummary = async (req, res) => {
 };
 app.get('/api/notifications/deliveries', verifyToken, verifyAdmin, getNotificationDeliveries);
 app.get('/api/notifications/summary', verifyToken, verifyAdmin, getNotificationSummary);
+
+// Client Mails tab (admin only): per-client inbox mail counts, Jev reads and
+// cost, and the mail auto-reject switch. Reads the dashboard backend's
+// collections; the switch itself goes through the dashboard backend so its
+// catch-up runs. See utils/clientMails.js.
+const getClientMailsOverview = async (req, res) => {
+  const parsed = parseClientMailsQuery(req.query);
+  if (parsed.error) return res.status(400).json({ success: false, error: parsed.error });
+  try {
+    return res.json(await loadClientMailsOverview(mongoose.connection.db, parsed));
+  } catch (error) {
+    console.error('Error in getClientMailsOverview:', error);
+    return res.status(500).json({ success: false, error: 'Could not load client mails' });
+  }
+};
+
+const setClientMailsAutoReject = async (req, res) => {
+  const email = String(req.params.email || '').toLowerCase().trim();
+  if (!isClientEmail(email)) return res.status(400).json({ success: false, error: 'A valid client email is required' });
+  const { enabled } = req.body || {};
+  if (enabled !== true && enabled !== false) return res.status(400).json({ success: false, error: 'enabled must be true or false' });
+  const { status, body } = await relayAutoReject({
+    baseUrl: FLASHFIRE_API_BASE_URL,
+    opsKey: FLASHFIRE_OPS_KEY,
+    email,
+    enabled,
+    updatedBy: req.user?.email || '',
+  });
+  if (status !== 200) console.warn(`setClientMailsAutoReject(${email}): ${status} ${body.error}`);
+  return res.status(status).json(body);
+};
+app.get('/api/client-mails/overview', verifyToken, verifyAdmin, getClientMailsOverview);
+app.post('/api/client-mails/:email/auto-reject', verifyToken, verifyAdmin, setClientMailsAutoReject);
 
 // Extension report: visible to ALL authenticated users
 app.get('/api/extension-jobs-report', verifyToken, getExtensionJobsReport);
