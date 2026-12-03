@@ -12,6 +12,7 @@ import {
 } from '../utils/dashboardManagerSelect.js';
 import { fetchDashboardManagerFullNames } from '../utils/fetchDashboardManagerCatalog.js';
 import { apiFetch, getCached, invalidateCache } from '../utils/apiClient';
+import { buildOperatorFilterOptions } from '../utils/operatorFilterOptions.js';
 
 const API_BASE = import.meta.env.VITE_BASE || 'https://clients-tracking-backend.onrender.com';
 // Scraper backend (local internal tool at DASH/scraper). Configurable via
@@ -977,10 +978,15 @@ export default function ClientJobAnalysis() {
     };
   }, []);
 
-  // Memoize unique operator names for filter dropdown
-  const uniqueOperatorNames = useMemo(
-    () => [...new Set(rows.map(r => r.lastAppliedOperatorName).filter(Boolean))].sort(),
-    [rows]
+  // "Last applied by" options: one entry per operator (case-insensitive), and
+  // only operators who applied in the last 7 days. See operatorFilterOptions.js.
+  const operatorFilterOptions = useMemo(
+    () => buildOperatorFilterOptions(rows, {
+      activeDays: 7,
+      selected: lastAppliedByFilter,
+      formatLabel: capitalizeOperatorName,
+    }),
+    [rows, lastAppliedByFilter]
   );
 
   // Get sorting number (same logic as Client Onboarding)
@@ -1586,10 +1592,7 @@ export default function ClientJobAnalysis() {
                     value={lastAppliedByFilter}
                     onChange={setLastAppliedByFilter}
                     title="Filter by operator"
-                    options={uniqueOperatorNames.map((name) => ({
-                      value: name,
-                      label: capitalizeOperatorName(name)
-                    }))}
+                    options={operatorFilterOptions}
                   />
                 </th>
                 <th className="px-2 py-1 text-left text-[11px] font-semibold uppercase tracking-wide text-slate-700">
