@@ -94,6 +94,7 @@ import {
   parseDeliveryQuery, buildHistoryAggregation, computeScheduled, filterScheduled, toCounts, istDayString,
   escapeRegex as escapeNotificationSearch, computeCoverage, ACTIVE_CLIENT_FILTER,
 } from './utils/notificationsLog.js';
+import { createWorkTimeHandler } from './utils/operatorWorkTime.js';
 import { parseClientMailsQuery, loadClientMailsOverview, relayAutoReject, isClientEmail } from './utils/clientMails.js';
 import { OnboardingJobModel } from './OnboardingJobModel.js';
 import { ClientOperationsModel } from './ClientOperationsModel.js';
@@ -7677,6 +7678,11 @@ const getOperationsPerformanceReport = async (req, res) => {
 };
 
 app.get('/api/operations/performance-report', optionalVerifyToken, getOperationsPerformanceReport);
+
+// Operators Performance > Work time (admin only): per-operator active hours,
+// sessions and breaks for a work day, built from apply timestamps. One read of
+// a few small fields per apply; the session maths is in utils/operatorWorkTime.js.
+app.get('/api/operations/work-time', verifyToken, verifyAdmin, createWorkTimeHandler(() => mongoose.connection.db));
 
 /**
  * Shared stages: parse IST job timestamp and filter to inclusive [startDate,endDate] in IST.

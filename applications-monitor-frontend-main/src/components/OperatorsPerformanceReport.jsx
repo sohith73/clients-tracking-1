@@ -1,7 +1,8 @@
-import React, { useState, useEffect, useMemo } from 'react';
-import { useNavigate } from 'react-router-dom';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { TopPerformersBarChart, MonthlyLeaderboard, TeamPerformanceSummary } from './OperationsCharts';
 import { AnimatedCounter } from './AnimatedCounter';
+import OperatorWorkTime from './OperatorWorkTime';
 
 const API_BASE = import.meta.env.VITE_BASE || "https://applications-monitor-api.flashfirejobs.com";
 
@@ -29,8 +30,32 @@ function formatIncentiveTierRange(tier) {
   return `${tier.min.toLocaleString()}–${tier.max.toLocaleString()}`;
 }
 
+// Work time reads every operator's apply times, so its API is admin only and
+// so is the tab. Everyone else sees the Applications view exactly as before.
+function isAdminUser() {
+  try {
+    return JSON.parse(localStorage.getItem('user') || '{}').role === 'admin';
+  } catch {
+    return false;
+  }
+}
+
+const VIEWS = [
+  { key: 'applications', label: 'Applications' },
+  { key: 'work-time', label: 'Work time' },
+];
+
 export default function OperatorsPerformanceReport() {
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const isAdmin = isAdminUser();
+  const view = isAdmin && searchParams.get('view') === 'work-time' ? 'work-time' : 'applications';
+  const setView = (key) => {
+    const next = new URLSearchParams(searchParams);
+    if (key === 'applications') next.delete('view');
+    else next.set('view', key);
+    setSearchParams(next, { replace: true });
+  };
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
   const [operations, setOperations] = useState([]);
@@ -46,12 +71,6 @@ export default function OperatorsPerformanceReport() {
     fetchOperations();
   }, []);
 
-  useEffect(() => {
-    if (startDate && endDate && operations.length > 0) {
-      fetchPerformanceReport();
-    }
-  }, [startDate, endDate, operations]);
-
   const fetchOperations = async () => {
     try {
       const response = await fetch(`${API_BASE}/api/operations`, {
@@ -66,7 +85,7 @@ export default function OperatorsPerformanceReport() {
     }
   };
 
-  const fetchPerformanceReport = async () => {
+  const fetchPerformanceReport = useCallback(async () => {
     try {
       setLoading(true);
       const params = new URLSearchParams({
@@ -100,16 +119,13 @@ export default function OperatorsPerformanceReport() {
     } finally {
       setLoading(false);
     }
-  };
+  }, [startDate, endDate]);
 
-  const formatDateForInput = (dateStr) => {
-    if (!dateStr) return '';
-    const date = new Date(dateStr);
-    const year = date.getFullYear();
-    const month = String(date.getMonth() + 1).padStart(2, '0');
-    const day = String(date.getDate()).padStart(2, '0');
-    return `${year}-${month}-${day}`;
-  };
+  useEffect(() => {
+    if (startDate && endDate && operations.length > 0) {
+      fetchPerformanceReport();
+    }
+  }, [startDate, endDate, operations.length, fetchPerformanceReport]);
 
   const formatDateForDisplay = (dateStr) => {
     if (!dateStr) return '';
@@ -118,23 +134,6 @@ export default function OperatorsPerformanceReport() {
     const day = String(date.getDate()).padStart(2, '0');
     const year = date.getFullYear();
     return `${month}/${day}/${year}`;
-  };
-
-  // Calculate monthly applications from date range
-  const calculateMonthlyApplications = (applications, startDate, endDate) => {
-    if (!startDate || !endDate || applications === 0) return 0;
-    
-    const start = new Date(startDate);
-    const end = new Date(endDate);
-    const daysDiff = Math.ceil((end - start) / (1000 * 60 * 60 * 24)) + 1; // +1 to include both start and end days
-    
-    if (daysDiff <= 0) return 0;
-    
-    // Calculate average per day and project to 30 days (monthly)
-    const avgPerDay = applications / daysDiff;
-    const monthlyProjected = Math.round(avgPerDay * 30);
-    
-    return monthlyProjected;
   };
 
   const getTierInfo = (monthlyApplications) => {
@@ -254,7 +253,11 @@ export default function OperatorsPerformanceReport() {
           <div className="flex items-start justify-between mb-6">
             <div className="flex-1">
               <h1 className="text-3xl font-bold text-slate-900 mb-2">Operators Performance Report</h1>
-              <p className="text-slate-600">Shows jobs applied within selected date range</p>
+              <p className="text-slate-600">
+                {view === 'work-time'
+                  ? 'How long each operator worked, from the times they marked jobs applied'
+                  : 'Shows jobs applied within selected date range'}
+              </p>
             </div>
             <button
               onClick={handleGoBack}
@@ -266,7 +269,26 @@ export default function OperatorsPerformanceReport() {
               Go Back
             </button>
           </div>
-          
+
+          {isAdmin && (
+            <div className={`inline-flex rounded-lg border border-slate-200 bg-slate-50 p-1 ${view === 'applications' ? 'mb-6' : ''}`} role="group" aria-label="Report view">
+              {VIEWS.map((v) => (
+                <button
+                  key={v.key}
+                  type="button"
+                  aria-pressed={view === v.key}
+                  onClick={() => setView(v.key)}
+                  className={`px-4 py-1.5 rounded-md text-sm font-semibold transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
+                    view === v.key ? 'bg-white text-indigo-700 shadow-sm border border-slate-200' : 'text-slate-600 hover:text-slate-900 border border-transparent'
+                  }`}
+                >
+                  {v.label}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {view === 'applications' && (<>
           {/* Incentive Structure Card - Collapsible */}
           <div className="mb-6 border border-slate-200 rounded-xl overflow-hidden">
             <button
@@ -386,9 +408,12 @@ export default function OperatorsPerformanceReport() {
               </div>
             </div>
           )}
+          </>)}
         </div>
 
-        {loading && (
+        {view === 'work-time' && <OperatorWorkTime />}
+
+        {view === 'applications' && loading && (
           <div className="bg-white rounded-lg shadow-sm border border-slate-200 p-6 mb-6">
             <div className="flex items-center justify-center">
               <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-green-600"></div>
@@ -397,7 +422,7 @@ export default function OperatorsPerformanceReport() {
           </div>
         )}
 
-        {!loading && startDate && endDate && (
+        {view === 'applications' && !loading && startDate && endDate && (
           <>
             <div className="bg-white rounded-lg shadow-sm border border-slate-200 p-6 mb-6">
               {(() => {
@@ -633,7 +658,7 @@ export default function OperatorsPerformanceReport() {
           </>
         )}
 
-        {!startDate || !endDate ? (
+        {view === 'applications' && (!startDate || !endDate) ? (
           <div className="bg-white rounded-lg shadow-sm border border-slate-200 p-12 text-center">
             <div className="text-slate-400 mb-4">
               <svg className="w-16 h-16 mx-auto" fill="none" stroke="currentColor" viewBox="0 0 24 24">

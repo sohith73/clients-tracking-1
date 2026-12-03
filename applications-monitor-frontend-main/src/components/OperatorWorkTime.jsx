@@ -1,0 +1,565 @@
+// Operators Performance > Work time (admin only).
+//
+// How long each operator actually worked, from the time they marked each
+// card Applied: work hours leave out breaks (any gap over 15 min), and a shift
+// that runs past midnight stays on the day it started. One request per view:
+// GET /api/operations/work-time?from=&to=. The maths is server side, in
+// applications_monitor_backend/utils/operatorWorkTime.js.
+
+import React, { useEffect, useMemo, useState } from 'react';
+import { apiFetch, getCached, isAbortError } from '../utils/apiClient';
+
+const TZ = 'Asia/Kolkata';
+const IST_OFFSET_MS = 330 * 60 * 1000;
+const DAY_START_HOUR = 5; // a work day runs 05:00 to 05:00 IST, same as the server
+const HOUR_MS = 60 * 60 * 1000;
+
+/** The work day "now" is in: before 5 am IST it is still yesterday. */
+function currentWorkDay(now = Date.now()) {
+  return new Date(now + IST_OFFSET_MS - DAY_START_HOUR * HOUR_MS).toISOString().slice(0, 10);
+}
+
+function shiftDay(day, delta) {
+  const d = new Date(`${day}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + delta);
+  return d.toISOString().slice(0, 10);
+}
+
+function prettyDay(day) {
+  return new Date(`${day}T00:00:00Z`).toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', month: 'short', timeZone: 'UTC' });
+}
+
+/** "1 Dec 9:57 am" in IST. */
+function fmtStamp(iso) {
+  const d = new Date(iso);
+  const day = d.toLocaleDateString('en-IN', { day: 'numeric', month: 'short', timeZone: TZ });
+  const time = d.toLocaleTimeString('en-IN', { hour: 'numeric', minute: '2-digit', hour12: true, timeZone: TZ }).toLowerCase();
+  return `${day} ${time}`;
+}
+
+function fmtTime(iso) {
+  return new Date(iso).toLocaleTimeString('en-IN', { hour: 'numeric', minute: '2-digit', hour12: true, timeZone: TZ }).toLowerCase();
+}
+
+function fmtHourLabel(h) {
+  const hh = ((h % 24) + 24) % 24;
+  const suffix = hh < 12 ? 'am' : 'pm';
+  return `${hh % 12 === 0 ? 12 : hh % 12} ${suffix}`;
+}
+
+const fmtHours = (h) => (h == null ? '-' : `${h.toFixed(1)} h`);
+const fmtNum = (n, dp = 1) => (n == null ? '-' : Number(n).toFixed(dp));
+
+const PRESETS = [
+  { key: 'today', label: 'Today' },
+  { key: 'yesterday', label: 'Yesterday' },
+  { key: 'week', label: 'Last 7 days' },
+];
+
+function rangeFor(preset, pickedDay) {
+  const today = currentWorkDay();
+  if (preset === 'yesterday') return { from: shiftDay(today, -1), to: shiftDay(today, -1) };
+  if (preset === 'week') return { from: shiftDay(today, -6), to: today };
+  if (preset === 'day' && pickedDay) return { from: pickedDay, to: pickedDay };
+  return { from: today, to: today };
+}
+
+// ---------------------------------------------------------------- columns ----
+
+const DAY_COLUMNS = [
+  { key: 'name', label: 'Intern', align: 'left', sort: (r) => r.name.toLowerCase() },
+  { key: 'applications', label: 'Applications', align: 'right', sort: (r) => r.applications },
+  { key: 'clients', label: 'Clients', align: 'right', sort: (r) => r.clients },
+  { key: 'firstAt', label: 'First', align: 'left', sort: (r) => r.firstAt },
+  { key: 'lastAt', label: 'Last', align: 'left', sort: (r) => r.lastAt },
+  { key: 'activeHours', label: 'Work hours', align: 'right', sort: (r) => r.activeHours, hint: 'Time spent applying. Any gap over 15 min counts as a break.' },
+  { key: 'minutesPerApp', label: 'Min per app', align: 'right', sort: (r) => r.minutesPerApp ?? Infinity, hint: 'Work hours divided by applications.' },
+  { key: 'appsPerActiveHour', label: 'Apps per hour', align: 'right', sort: (r) => r.appsPerActiveHour ?? -1 },
+  { key: 'spanHours', label: 'First to last', align: 'right', sort: (r) => r.spanHours, hint: 'First to last apply of each shift, breaks included.' },
+  { key: 'breakHours', label: 'Breaks', align: 'right', sort: (r) => r.breakHours },
+  { key: 'sessionCount', label: 'Sessions', align: 'right', sort: (r) => r.sessionCount },
+];
+
+const AVG_COLUMNS = [
+  { key: 'name', label: 'Intern', align: 'left', sort: (r) => r.name.toLowerCase() },
+  { key: 'daysWorked', label: 'Days worked', align: 'right', sort: (r) => r.daysWorked },
+  { key: 'applications', label: 'Applications', align: 'right', sort: (r) => r.applications },
+  { key: 'avgApplicationsPerDay', label: 'Apps per day', align: 'right', sort: (r) => r.avgApplicationsPerDay },
+  { key: 'avgActiveHoursPerDay', label: 'Work hours per day', align: 'right', sort: (r) => r.avgActiveHoursPerDay },
+  { key: 'avgSpanHoursPerDay', label: 'First to last per day', align: 'right', sort: (r) => r.avgSpanHoursPerDay },
+  { key: 'minutesPerApp', label: 'Min per app', align: 'right', sort: (r) => r.minutesPerApp ?? Infinity },
+  { key: 'appsPerActiveHour', label: 'Apps per hour', align: 'right', sort: (r) => r.appsPerActiveHour ?? -1 },
+  { key: 'deletedAfterApply', label: 'Deleted after apply', align: 'right', sort: (r) => r.deletedAfterApply },
+];
+
+function useSorted(rows, columns, initial = { key: 'applications', dir: 'desc' }) {
+  const [sort, setSort] = useState(initial);
+  const sorted = useMemo(() => {
+    const col = columns.find((c) => c.key === sort.key) || columns[0];
+    const out = [...rows].sort((a, b) => {
+      const x = col.sort(a);
+      const y = col.sort(b);
+      if (x < y) return sort.dir === 'asc' ? -1 : 1;
+      if (x > y) return sort.dir === 'asc' ? 1 : -1;
+      return a.name.localeCompare(b.name);
+    });
+    return out;
+  }, [rows, columns, sort]);
+  const toggle = (key) =>
+    setSort((s) => (s.key === key ? { key, dir: s.dir === 'asc' ? 'desc' : 'asc' } : { key, dir: key === 'name' ? 'asc' : 'desc' }));
+  return { sorted, sort, toggle };
+}
+
+function SortHeader({ col, sort, onSort }) {
+  const active = sort.key === col.key;
+  const ariaSort = active ? (sort.dir === 'asc' ? 'ascending' : 'descending') : 'none';
+  return (
+    <th scope="col" aria-sort={ariaSort} className={`px-3 py-3 text-xs font-semibold text-slate-700 uppercase whitespace-nowrap ${col.align === 'right' ? 'text-right' : 'text-left'}`}>
+      <button
+        type="button"
+        onClick={() => onSort(col.key)}
+        title={col.hint || undefined}
+        className={`inline-flex items-center gap-1 uppercase rounded hover:text-slate-900 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${col.align === 'right' ? 'flex-row-reverse' : ''}`}
+      >
+        <span>{col.label}</span>
+        <span aria-hidden="true" className={`text-[10px] ${active ? 'text-indigo-600' : 'text-slate-300'}`}>
+          {active && sort.dir === 'asc' ? '▲' : '▼'}
+        </span>
+      </button>
+    </th>
+  );
+}
+
+// ------------------------------------------------------------------ flags ----
+
+const FLAG_STYLE = {
+  bursts: 'bg-amber-50 text-amber-700 border-amber-200',
+  lone: 'bg-slate-50 text-slate-600 border-slate-200',
+  shifts: 'bg-slate-50 text-slate-600 border-slate-200',
+  'past-midnight': 'bg-indigo-50 text-indigo-700 border-indigo-200',
+  'not-in-list': 'bg-rose-50 text-rose-700 border-rose-200',
+};
+
+function flagText(f) {
+  switch (f.kind) {
+    case 'bursts':
+      return { label: `${f.count} in bursts`, title: `${f.count} applications were marked in runs of 5 or more, under 10 seconds apart. Usually applied earlier and ticked off together, so the time they took is not in the timestamps.` };
+    case 'lone':
+      return { label: `${f.count} lone`, title: `${f.count} application${f.count === 1 ? '' : 's'} with nothing else within an hour either side. Often a quick fix, not a work session.` };
+    case 'shifts':
+      return { label: `${f.count} shifts`, title: 'Worked in separate blocks at least 4 hours apart. Each block is counted on its own.' };
+    case 'past-midnight':
+      return { label: 'Past midnight', title: 'This shift ran past midnight. It stays on the day it started.' };
+    case 'not-in-list':
+      return { label: 'Not in list', title: 'This name has no operator account in the portal. Their applications still count.' };
+    default:
+      return { label: f.kind, title: '' };
+  }
+}
+
+function Flags({ flags }) {
+  if (!flags?.length) return null;
+  return (
+    <div className="mt-1 flex flex-wrap gap-1">
+      {flags.map((f) => {
+        const t = flagText(f);
+        return (
+          <span key={f.kind} title={t.title} className={`inline-flex items-center whitespace-nowrap rounded-full border px-1.5 py-px text-[10px] font-semibold ${FLAG_STYLE[f.kind] || FLAG_STYLE.lone}`}>
+            {t.label}
+          </span>
+        );
+      })}
+    </div>
+  );
+}
+
+// --------------------------------------------------------------- timeline ----
+
+/** Sessions on a 05:00 to 05:00 bar for the row's work day. */
+function SessionTimeline({ row }) {
+  const dayStart = Date.parse(`${row.date}T00:00:00Z`) - IST_OFFSET_MS + DAY_START_HOUR * HOUR_MS;
+  const span = 24 * HOUR_MS;
+  const pct = (iso) => Math.min(100, Math.max(0, ((Date.parse(iso) - dayStart) / span) * 100));
+  const ticks = [0, 3, 6, 9, 12, 15, 18, 21, 24];
+  return (
+    <div>
+      <div className="relative h-7 rounded-md bg-slate-100 border border-slate-200" role="img" aria-label={`${row.sessionCount} work sessions between ${fmtTime(row.firstAt)} and ${fmtTime(row.lastAt)}`}>
+        {ticks.slice(1, -1).map((t) => (
+          <span key={t} aria-hidden="true" className="absolute top-0 bottom-0 w-px bg-slate-200" style={{ left: `${(t / 24) * 100}%` }} />
+        ))}
+        {row.sessions.map((s) => {
+          const left = pct(s.startAt);
+          const width = Math.max(0.35, pct(s.endAt) - left);
+          return (
+            <span
+              key={s.startAt}
+              title={`${fmtTime(s.startAt)} to ${fmtTime(s.endAt)}, ${s.applies} marked applied`}
+              className="absolute top-1 bottom-1 rounded bg-indigo-500"
+              style={{ left: `${left}%`, width: `${width}%` }}
+            />
+          );
+        })}
+      </div>
+      <div className="relative mt-1 h-4 text-[10px] text-slate-400" aria-hidden="true">
+        {ticks.map((t) => (
+          <span
+            key={t}
+            className={`absolute whitespace-nowrap ${t === 0 ? '' : t === 24 ? '-translate-x-full' : '-translate-x-1/2'}`}
+            style={{ left: `${(t / 24) * 100}%` }}
+          >
+            {fmtHourLabel(DAY_START_HOUR + t)}
+          </span>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function RowDetails({ row }) {
+  const facts = [
+    ['Longest session', `${row.longestSessionMin} min`],
+    ['Median gap between applies', row.medianGapMin == null ? '-' : `${fmtNum(row.medianGapMin)} min`],
+    ['Busiest hour', `${fmtHourLabel(row.peakHour)} (${row.peakHourApps})`],
+    ['Idle share of first to last', `${row.idlePct}%`],
+    ['Apply clicks', `${row.applyClicks}${row.deletedAfterApply ? ` (${row.deletedAfterApply} deleted after)` : ''}`],
+  ];
+  return (
+    <div className="px-4 py-4 space-y-4">
+      <SessionTimeline row={row} />
+      <dl className="grid grid-cols-2 md:grid-cols-5 gap-3">
+        {facts.map(([k, v]) => (
+          <div key={k} className="rounded-lg border border-slate-200 bg-white px-3 py-2">
+            <dt className="text-[11px] text-slate-500">{k}</dt>
+            <dd className="text-sm font-semibold text-slate-900 tabular-nums">{v}</dd>
+          </div>
+        ))}
+      </dl>
+      <ol className="flex flex-wrap gap-1.5" aria-label="Sessions">
+        {row.sessions.map((s) => (
+          <li key={s.startAt} className="rounded-md border border-slate-200 bg-white px-2 py-1 text-xs text-slate-600 tabular-nums">
+            {fmtTime(s.startAt)} to {fmtTime(s.endAt)} <span className="text-slate-400">· {s.applies} marked</span>
+          </li>
+        ))}
+      </ol>
+    </div>
+  );
+}
+
+// ------------------------------------------------------------------ tables ----
+
+function DayTable({ day }) {
+  const { sorted, sort, toggle } = useSorted(day.rows, DAY_COLUMNS);
+  const [open, setOpen] = useState(() => new Set());
+  const flip = (key) =>
+    setOpen((s) => {
+      const n = new Set(s);
+      if (n.has(key)) n.delete(key);
+      else n.add(key);
+      return n;
+    });
+  const t = day.totals;
+  const cell = 'px-3 py-3 text-sm tabular-nums whitespace-nowrap';
+
+  if (day.rows.length === 0 && day.others.applications === 0) {
+    return <p className="px-4 py-8 text-center text-sm text-slate-500">No applications on this day.</p>;
+  }
+
+  return (
+    <div className="overflow-x-auto">
+      <table className="w-full">
+        <thead className="bg-slate-50">
+          <tr>
+            {DAY_COLUMNS.map((c) => (
+              <SortHeader key={c.key} col={c} sort={sort} onSort={toggle} />
+            ))}
+          </tr>
+        </thead>
+        <tbody className="divide-y divide-slate-200">
+          {sorted.map((r) => {
+            const isOpen = open.has(r.key);
+            const detailId = `wt-${day.date}-${r.key}`.replace(/[^a-zA-Z0-9-]/g, '-');
+            return (
+              <React.Fragment key={r.key}>
+                <tr className={isOpen ? 'bg-indigo-50/40' : 'hover:bg-slate-50'}>
+                  <td className="px-3 py-3 text-sm align-top">
+                    <button
+                      type="button"
+                      onClick={() => flip(r.key)}
+                      aria-expanded={isOpen}
+                      aria-controls={detailId}
+                      className="inline-flex items-center gap-1.5 font-medium text-slate-900 rounded hover:text-indigo-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+                    >
+                      <svg aria-hidden="true" className={`w-3.5 h-3.5 text-slate-400 transition-transform ${isOpen ? 'rotate-90' : ''}`} fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M9 5l7 7-7 7" />
+                      </svg>
+                      {r.name}
+                    </button>
+                    <Flags flags={r.flags} />
+                  </td>
+                  <td className={`${cell} text-right font-bold text-slate-900 align-top`}>{r.applications}</td>
+                  <td className={`${cell} text-right text-slate-700 align-top`}>{r.clients}</td>
+                  <td className={`${cell} text-slate-700 align-top`}>{fmtStamp(r.firstAt)}</td>
+                  <td className={`${cell} text-slate-700 align-top`}>{fmtStamp(r.lastAt)}</td>
+                  <td className={`${cell} text-right font-semibold text-slate-900 align-top`}>{fmtHours(r.activeHours)}</td>
+                  <td className={`${cell} text-right text-slate-700 align-top`}>{fmtNum(r.minutesPerApp)}</td>
+                  <td className={`${cell} text-right text-slate-700 align-top`}>{fmtNum(r.appsPerActiveHour)}</td>
+                  <td className={`${cell} text-right text-slate-500 align-top`}>{fmtHours(r.spanHours)}</td>
+                  <td className={`${cell} text-right text-slate-500 align-top`}>{fmtHours(r.breakHours)}</td>
+                  <td className={`${cell} text-right text-slate-500 align-top`}>{r.sessionCount}</td>
+                </tr>
+                {isOpen && (
+                  <tr id={detailId} className="bg-slate-50/70">
+                    <td colSpan={DAY_COLUMNS.length} className="p-0">
+                      <RowDetails row={r} />
+                    </td>
+                  </tr>
+                )}
+              </React.Fragment>
+            );
+          })}
+          {day.others.applications > 0 && (
+            <tr>
+              <td className="px-3 py-3 text-sm text-slate-600" title="Cards the client moved to Applied themselves. Counted, not timed.">
+                <span className="pl-5">Others</span>
+                <span className="block pl-5 text-[11px] text-slate-400 whitespace-nowrap">By the client</span>
+              </td>
+              <td className={`${cell} text-right font-bold text-slate-700`}>{day.others.applications}</td>
+              <td className={`${cell} text-right text-slate-600`}>{day.others.clients}</td>
+              <td colSpan={DAY_COLUMNS.length - 3} className="px-3 py-3 text-xs text-slate-400">Not timed</td>
+            </tr>
+          )}
+        </tbody>
+        <tfoot className="bg-slate-50 border-t-2 border-slate-200">
+          <tr>
+            <th scope="row" className="px-3 py-3 text-left text-sm font-semibold text-slate-900">
+              <span className="pl-5">Total</span>
+              <span className="block pl-5 text-[11px] font-normal text-slate-500">{t.operators} working</span>
+            </th>
+            <td className={`${cell} text-right font-bold text-slate-900`}>{t.applicationsWithOthers}</td>
+            <td className={`${cell} text-right font-semibold text-slate-900`}>{t.clients}</td>
+            <td className={cell} />
+            <td className={cell} />
+            <td className={`${cell} text-right font-bold text-slate-900`}>{fmtHours(t.activeHours)}</td>
+            <td className={`${cell} text-right font-semibold text-slate-900`}>{fmtNum(t.minutesPerApp)}</td>
+            <td className={`${cell} text-right font-semibold text-slate-900`}>{fmtNum(t.appsPerActiveHour)}</td>
+            <td className={`${cell} text-right text-slate-600`}>{fmtHours(t.spanHours)}</td>
+            <td className={`${cell} text-right text-slate-600`}>{fmtHours(t.breakHours)}</td>
+            <td className={cell} />
+          </tr>
+        </tfoot>
+      </table>
+    </div>
+  );
+}
+
+function AveragesTable({ summary }) {
+  const { sorted, sort, toggle } = useSorted(summary, AVG_COLUMNS);
+  const cell = 'px-3 py-3 text-sm tabular-nums whitespace-nowrap text-right';
+  if (summary.length === 0) return <p className="px-4 py-8 text-center text-sm text-slate-500">No applications in these days.</p>;
+  return (
+    <div className="overflow-x-auto">
+      <table className="w-full">
+        <thead className="bg-slate-50">
+          <tr>
+            {AVG_COLUMNS.map((c) => (
+              <SortHeader key={c.key} col={c} sort={sort} onSort={toggle} />
+            ))}
+          </tr>
+        </thead>
+        <tbody className="divide-y divide-slate-200">
+          {sorted.map((r) => (
+            <tr key={r.key} className="hover:bg-slate-50">
+              <td className="px-3 py-3 text-sm font-medium text-slate-900">{r.name}</td>
+              <td className={`${cell} text-slate-700`}>{r.daysWorked}</td>
+              <td className={`${cell} font-bold text-slate-900`}>{r.applications}</td>
+              <td className={`${cell} text-slate-700`}>{fmtNum(r.avgApplicationsPerDay)}</td>
+              <td className={`${cell} font-semibold text-slate-900`}>{fmtHours(r.avgActiveHoursPerDay)}</td>
+              <td className={`${cell} text-slate-500`}>{fmtHours(r.avgSpanHoursPerDay)}</td>
+              <td className={`${cell} text-slate-700`}>{fmtNum(r.minutesPerApp)}</td>
+              <td className={`${cell} text-slate-700`}>{fmtNum(r.appsPerActiveHour)}</td>
+              <td className={`${cell} text-slate-500`}>{r.deletedAfterApply}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+function StatCard({ label, value, hint, tone }) {
+  const tones = {
+    blue: 'from-blue-50 to-blue-100 border-blue-200 text-blue-700 text-blue-900 text-blue-600',
+    green: 'from-green-50 to-green-100 border-green-200 text-green-700 text-green-900 text-green-600',
+    indigo: 'from-indigo-50 to-indigo-100 border-indigo-200 text-indigo-700 text-indigo-900 text-indigo-600',
+    slate: 'from-slate-50 to-slate-100 border-slate-200 text-slate-700 text-slate-900 text-slate-600',
+  };
+  const [from, to, border, labelC, valueC, hintC] = tones[tone].split(' ');
+  return (
+    <div className={`bg-gradient-to-br ${from} ${to} rounded-xl p-5 border ${border}`}>
+      <div className={`text-sm font-semibold ${labelC} mb-1`}>{label}</div>
+      <div className={`text-3xl font-bold ${valueC} tabular-nums`}>{value}</div>
+      {hint ? <div className={`text-xs ${hintC} mt-1`}>{hint}</div> : null}
+    </div>
+  );
+}
+
+// -------------------------------------------------------------------- page ----
+
+export default function OperatorWorkTime() {
+  const [preset, setPreset] = useState('today');
+  const [pickedDay, setPickedDay] = useState('');
+  const [weekView, setWeekView] = useState('days');
+  const [state, setState] = useState({ status: 'loading', data: null, error: '' });
+
+  const { from, to } = rangeFor(preset, pickedDay);
+  const isRange = from !== to;
+
+  useEffect(() => {
+    const ctrl = new AbortController();
+    setState((s) => ({ status: 'loading', data: s.data, error: '' }));
+    const path = `/api/operations/work-time?from=${from}&to=${to}`;
+    // Past days do not change; today does, so it is cached only briefly. The
+    // request itself is not aborted: getCached shares one in-flight promise per
+    // key, and aborting it would hand the next caller (StrictMode's second
+    // effect, or a quick click back) an already-cancelled request. A stale
+    // answer is dropped below instead.
+    const ttl = to < currentWorkDay() ? 10 * 60_000 : 30_000;
+    getCached(path, () => apiFetch(path), { ttl })
+      .then((data) => {
+        if (!ctrl.signal.aborted) setState({ status: 'ready', data, error: '' });
+      })
+      .catch((err) => {
+        if (isAbortError(err) || ctrl.signal.aborted) return;
+        const msg = err.status === 403 ? 'Only admins can see work time.' : err.message || 'Could not load work time.';
+        setState({ status: 'error', data: null, error: msg });
+      });
+    return () => ctrl.abort();
+  }, [from, to]);
+
+  const data = state.data && state.data.from === from && state.data.to === to ? state.data : null;
+  const daysDesc = data ? [...data.days].reverse() : [];
+
+  const headline = useMemo(() => {
+    if (!data) return null;
+    const apps = data.days.reduce((s, d) => s + d.totals.applicationsWithOthers, 0);
+    const hours = data.days.reduce((s, d) => s + d.totals.activeHours, 0);
+    const opApps = data.days.reduce((s, d) => s + d.totals.applications, 0);
+    return {
+      apps,
+      hours,
+      perHour: hours > 0 ? opApps / hours : null,
+      minPerApp: opApps > 0 ? (hours * 60) / opApps : null,
+      operators: data.summary.length,
+    };
+  }, [data]);
+
+  const btn = (active) =>
+    `px-4 py-2 rounded-lg text-sm font-medium border transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
+      active ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
+    }`;
+
+  return (
+    <>
+      <div className="bg-white rounded-lg shadow-sm border border-slate-200 p-6 mb-6">
+        <div className="flex flex-wrap items-end gap-3">
+          <div className="flex flex-wrap gap-2" role="group" aria-label="Date range">
+            {PRESETS.map((p) => (
+              <button key={p.key} type="button" aria-pressed={preset === p.key} onClick={() => setPreset(p.key)} className={btn(preset === p.key)}>
+                {p.label}
+              </button>
+            ))}
+          </div>
+          <label className="flex flex-col text-xs font-semibold text-slate-600">
+            <span className="mb-1">Pick a day</span>
+            <input
+              type="date"
+              value={preset === 'day' ? pickedDay : ''}
+              max={currentWorkDay()}
+              onChange={(e) => {
+                setPickedDay(e.target.value);
+                setPreset(e.target.value ? 'day' : 'today');
+              }}
+              className="px-3 py-2 border border-slate-300 rounded-lg text-sm font-normal text-slate-800 bg-white shadow-sm focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500"
+            />
+          </label>
+          {isRange && (
+            <div className="ml-auto flex gap-2" role="group" aria-label="Week view">
+              <button type="button" aria-pressed={weekView === 'days'} onClick={() => setWeekView('days')} className={btn(weekView === 'days')}>
+                Per day
+              </button>
+              <button type="button" aria-pressed={weekView === 'avg'} onClick={() => setWeekView('avg')} className={btn(weekView === 'avg')}>
+                Averages
+              </button>
+            </div>
+          )}
+        </div>
+        <p className="mt-4 text-sm text-slate-600">
+          {isRange ? `${prettyDay(from)} to ${prettyDay(to)}` : prettyDay(from)}
+          <span className="text-slate-400"> · work day runs 5 am to 5 am IST</span>
+        </p>
+      </div>
+
+      {state.status === 'error' && (
+        <div role="alert" className="bg-red-50 border border-red-200 rounded-lg p-4 mb-6 text-sm text-red-700">
+          {state.error}
+        </div>
+      )}
+
+      {state.status === 'loading' && !data && (
+        <div className="bg-white rounded-lg shadow-sm border border-slate-200 p-6 mb-6">
+          <div className="flex items-center justify-center" role="status">
+            <div className="animate-spin rounded-full h-10 w-10 border-b-2 border-indigo-600" />
+            <span className="ml-4 text-slate-600">Loading work time...</span>
+          </div>
+        </div>
+      )}
+
+      {data && headline && (
+        <div className={state.status === 'loading' ? 'opacity-60 transition-opacity' : 'transition-opacity'} aria-busy={state.status === 'loading'}>
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-4 mb-6">
+            <StatCard tone="blue" label="Applications" value={headline.apps.toLocaleString()} hint={isRange ? 'In these days' : 'On this day'} />
+            <StatCard tone="green" label="Work hours" value={`${headline.hours.toFixed(1)} h`} hint={`${headline.operators} ${headline.operators === 1 ? 'person' : 'people'} working`} />
+            <StatCard tone="indigo" label="Apps per hour" value={fmtNum(headline.perHour)} hint="Team, per work hour" />
+            <StatCard tone="slate" label="Min per app" value={fmtNum(headline.minPerApp)} hint="Team average" />
+          </div>
+
+          {isRange && weekView === 'avg' ? (
+            <div className="bg-white rounded-lg shadow-sm border border-slate-200 mb-6">
+              <h3 className="px-6 pt-5 pb-3 text-lg font-semibold text-slate-900">Averages per day worked</h3>
+              <AveragesTable summary={data.summary} />
+            </div>
+          ) : (
+            daysDesc.map((d) => (
+              <div key={d.date} className="bg-white rounded-lg shadow-sm border border-slate-200 mb-6">
+                <div className="px-6 pt-5 pb-3 flex items-baseline justify-between gap-4">
+                  <h3 className="text-lg font-semibold text-slate-900">{prettyDay(d.date)}</h3>
+                  {d.rows.length > 0 && <p className="text-xs text-slate-500">Click a name to see their sessions</p>}
+                </div>
+                <DayTable day={d} />
+              </div>
+            ))
+          )}
+
+          <details className="bg-white rounded-lg shadow-sm border border-slate-200 mb-6 group">
+            <summary className="cursor-pointer select-none px-6 py-4 text-sm font-semibold text-slate-700 hover:bg-slate-50 rounded-lg focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500">
+              How work hours are worked out
+            </summary>
+            <div className="px-6 pb-5 text-sm text-slate-600 space-y-2">
+              <p>Each application is timed by when the card was moved to Applied, and credited to the person named on that move.</p>
+              <p>
+                A gap of more than {data.method.idleGapMin} min between applications is a break. Each run of work gets {data.method.handlingMin} min added for the first application, so one application on its own still counts as some work.
+              </p>
+              <p>
+                A gap of {data.method.shiftGapHours} hours or more starts a new shift. A shift counts on the day it starts, with the day starting at {data.method.dayStartHour} am, so working 1 pm to 2 am is one shift.
+              </p>
+              <p>Applications only count cards still in Applied, Interviewing, Rejected or Offer, the same as the Applications view. Cards deleted right after applying still count toward time.</p>
+              <p className="text-slate-500">
+                What this cannot see: time spent before marking (an intern who applies to ten jobs and then marks them all at once shows up as a burst), and work that never ends in an apply.
+              </p>
+            </div>
+          </details>
+        </div>
+      )}
+    </>
+  );
+}
