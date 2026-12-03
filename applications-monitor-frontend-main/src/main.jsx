@@ -4,6 +4,7 @@ import ReactDOM from 'react-dom/client';
 import './index.css';
 import App, { AttendanceRoute } from './App';
 import { Lazy } from './components/RouteFallback.jsx';
+import { Toaster } from 'react-hot-toast';
 
 // Log unhandled promise rejections with clear prefix. Many "message channel closed" errors come from
 // browser extensions (ad blockers, React DevTools, etc.), not from app code. Filter by [App] to see real errors.
@@ -31,6 +32,7 @@ const OperatorsPerformanceReport = React.lazy(() => import('./components/Operato
 const ExtensionJobsReport = React.lazy(() => import('./components/ExtensionJobsReport.jsx'));
 const JobsAddedReport = React.lazy(() => import('./components/JobsAddedReport.jsx'));
 const NotificationsPage = React.lazy(() => import('./components/NotificationsPage.jsx'));
+const ClientMailsPage = React.lazy(() => import('./components/ClientMailsPage.jsx'));
 const ClientOnboarding = React.lazy(() => import('./components/ClientOnboarding.jsx'));
 const AdminSummariesPage = React.lazy(() => import('./components/AdminSummariesPage.jsx'));
 const AutoExtensionReport = React.lazy(() => import('./components/AutoExtensionReport.jsx'));
@@ -67,6 +69,7 @@ const router = createBrowserRouter([
       { path: '/extension-jobs-report', element: <Lazy><ExtensionJobsReport /></Lazy> },
       { path: '/jobs-added', element: <Lazy><JobsAddedReport /></Lazy> },
       { path: '/notifications', element: <Lazy><NotificationsPage /></Lazy> },
+      { path: '/client-mails', element: <Lazy><ClientMailsPage /></Lazy> },
       { path: '/ai-summaries', element: <Lazy><AdminSummariesPage /></Lazy> },
       { path: '/auto-extension', element: <Lazy><AutoExtensionReport /></Lazy> }
     ]
@@ -74,5 +77,10 @@ const router = createBrowserRouter([
 ]);
 
 ReactDOM.createRoot(document.getElementById('root')).render(
-  <RouterProvider router={router} />
+  <>
+    <RouterProvider router={router} />
+    {/* Mounted once for the whole portal. Pages have called toast() for a long
+        time, but nothing rendered them until this was added. */}
+    <Toaster position="top-right" toastOptions={{ duration: 4000, style: { fontSize: '14px' } }} />
+  </>
 );
