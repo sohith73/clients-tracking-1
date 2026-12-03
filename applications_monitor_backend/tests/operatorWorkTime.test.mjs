@@ -1,0 +1,312 @@
+// Operators Performance > Work time: the session maths, and the endpoint on a
+// real mongod from mongodb-memory-server. All names and data are made up.
+
+import { test, before, after, beforeEach } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { MongoMemoryServer } from 'mongodb-memory-server';
+import mongoose from 'mongoose';
+import express from 'express';
+
+import {
+  WORK_TIME_DEFAULTS,
+  MAX_RANGE_DAYS,
+  parseAppliedDateMs,
+  appliedDayPatterns,
+  applierFromTimeline,
+  makeOperatorResolver,
+  buildSessions,
+  countBurstApplies,
+  computeWorkTime,
+  parseWorkTimeQuery,
+  isCountedStatus,
+  workDayOf,
+  createWorkTimeHandler,
+} from '../utils/operatorWorkTime.js';
+
+const MIN = 60 * 1000;
+/** Epoch ms for an IST wall-clock time, e.g. ist('2026-12-01', '09:57'). */
+const ist = (day, hhmm, ss = 0) => Date.parse(`${day}T${hhmm}:${String(ss).padStart(2, '0')}+05:30`);
+/** The string UpdateChanges writes into appliedDate for that instant. */
+const appliedString = (ms) => new Date(ms).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' });
+
+const OPS = [
+  { name: 'Asha', email: 'asha@flashfirehq' },
+  { name: 'ravi', email: 'ravi@flashfirehq' },
+];
+const resolve = makeOperatorResolver(OPS);
+const act = (name, at, client = 'c1@example.com', counted = true) => ({ person: resolve(name), at, client, counted });
+const rowFor = (report, day, name) => report.days.find((d) => d.date === day).rows.find((r) => r.name === name);
+
+// -- parsing ------------------------------------------------------------------
+
+test('appliedDate: day-first en-IN, including 12 am and 12 pm', () => {
+  assert.equal(parseAppliedDateMs('1/12/2026, 9:57:12 am'), ist('2026-12-01', '09:57', 12));
+  assert.equal(parseAppliedDateMs('01/12/2026, 10:34:00 pm'), ist('2026-12-01', '22:34'));
+  assert.equal(parseAppliedDateMs('2/12/2026, 12:05:00 am'), ist('2026-12-02', '00:05'));
+  assert.equal(parseAppliedDateMs('2/12/2026, 12:05:00 pm'), ist('2026-12-02', '12:05'));
+  // Round trip with the exact writer the dashboard uses.
+  const t = ist('2026-12-01', '13:15', 42);
+  assert.equal(parseAppliedDateMs(appliedString(t)), t);
+  assert.equal(parseAppliedDateMs('2026-12-01T08:00:00.000Z'), Date.parse('2026-12-01T08:00:00.000Z'));
+  for (const bad of ['', null, 'yesterday', '31/11/2026, 1:00:00 pm', '1/13/2026, 1:00:00 pm', '1/12/2026, 13:00:00 pm']) {
+    assert.equal(parseAppliedDateMs(bad), null, String(bad));
+  }
+});
+
+test('day patterns match padded and unpadded forms, never a neighbouring day', () => {
+  const pats = appliedDayPatterns(['2026-12-01']);
+  const hit = (s) => pats.some((p) => p.test(s));
+  assert.ok(hit('1/12/2026, 9:57:12 am'));
+  assert.ok(hit('01/12/2026, 9:57:12 am'));
+  assert.ok(!hit('11/12/2026, 9:57:12 am'));
+  assert.ok(!hit('1/1/2026, 9:57:12 am'));
+  assert.ok(!hit('21/12/2026, 9:57:12 am'));
+  // Every pattern has a literal prefix, or Mongo scans the whole index.
+  for (const p of pats) assert.match(p.source, /^\^\d/);
+});
+
+// -- attribution ----------------------------------------------------------------
+
+test('the applier is the first "applied by" entry, not whoever touched the card last', () => {
+  assert.equal(applierFromTimeline(['Added', 'saved', 'applied by Asha', 'interviewing by user']), 'Asha');
+  assert.equal(applierFromTimeline(['Added', 'Applied by ravi ', 'applied by Asha']), 'ravi');
+  assert.equal(applierFromTimeline(['Added', 'saved']), '');
+  assert.equal(applierFromTimeline(null), '');
+});
+
+test('name variants merge into one person; unknown names keep their own row', () => {
+  const a = resolve('Asha');
+  assert.equal(resolve('asha'), a);
+  assert.equal(resolve('ASHA'), a);
+  assert.equal(resolve('asha@flashfirehq'), a);
+  assert.equal(a.name, 'Asha');
+  assert.equal(resolve('Ravi').name, 'Ravi', 'display name is capitalised even when stored lowercase');
+  assert.deepEqual(resolve('Meera'), { key: 'name:meera', name: 'Meera', email: null, known: false, other: false });
+  assert.equal(resolve('user').other, true, 'the client moving their own card is not operator work');
+  assert.equal(resolve('').other, true);
+});
+
+test('counted statuses follow the Applications view', () => {
+  for (const s of ['applied by Asha', 'interviewing by user', 'rejected by Mail', 'offer by user']) assert.ok(isCountedStatus(s), s);
+  for (const s of ['deleted by Asha', 'removed by ravi', 'saved', '']) assert.ok(!isCountedStatus(s), s);
+});
+
+// -- sessions -------------------------------------------------------------------
+
+test('a gap over 15 min starts a new session; 15 min exactly does not', () => {
+  const t0 = ist('2026-12-01', '10:00');
+  const s = buildSessions([t0, t0 + 15 * MIN, t0 + 15 * MIN + 16 * MIN]);
+  assert.equal(s.length, 2);
+  assert.deepEqual(s.map((x) => x.applies), [2, 1]);
+});
+
+test('each session is credited the handling time, so a lone apply is 2 min, not zero', () => {
+  const t0 = ist('2026-12-01', '10:00');
+  const [s] = buildSessions([t0]);
+  assert.equal(s.endAt - s.startAt, WORK_TIME_DEFAULTS.handlingMin * MIN);
+});
+
+test('active hours leave out breaks; span does not', () => {
+  // 10:00-11:00 every 3 min, lunch, 12:00-13:00 every 3 min.
+  const times = [];
+  for (let m = 0; m <= 60; m += 3) times.push(ist('2026-12-01', '10:00') + m * MIN);
+  for (let m = 0; m <= 60; m += 3) times.push(ist('2026-12-01', '12:00') + m * MIN);
+  const r = computeWorkTime(times.map((t) => act('Asha', t)), { from: '2026-12-01', to: '2026-12-01' });
+  const row = rowFor(r, '2026-12-01', 'Asha');
+  assert.equal(row.applications, 42);
+  assert.equal(row.sessionCount, 2);
+  assert.equal(row.activeHours, round2((2 * 62) / 60));
+  assert.equal(row.spanHours, round2(182 / 60));
+  assert.equal(row.breakHours, round2(58 / 60));
+  assert.equal(row.minutesPerApp, round1(124 / 42));
+  assert.equal(row.medianGapMin, 3);
+  assert.equal(row.peakHour, 10);
+});
+
+const round1 = (x) => Math.round(x * 10) / 10;
+const round2 = (x) => Math.round(x * 100) / 100;
+
+// -- midnight and shifts -------------------------------------------------------
+
+test('a shift past midnight is one row on the day it started', () => {
+  // 12:42 pm to 2:29 am next morning, applies every 10 min.
+  const start = ist('2026-12-01', '12:42');
+  const end = ist('2026-12-02', '02:29');
+  const times = [];
+  for (let t = start; t < end; t += 10 * MIN) times.push(t);
+  times.push(end);
+  const r = computeWorkTime(times.map((t) => act('Asha', t)), { from: '2026-12-01', to: '2026-12-02' });
+  const row = rowFor(r, '2026-12-01', 'Asha');
+  assert.equal(row.applications, times.length);
+  assert.equal(row.firstAt, new Date(start).toISOString());
+  assert.equal(row.lastAt, new Date(end).toISOString());
+  assert.ok(row.flags.some((f) => f.kind === 'past-midnight'));
+  assert.equal(r.days[1].rows.length, 0, 'nothing leaks into the next day');
+});
+
+test('a shift that starts at 00:10 belongs to the evening before; one at 05:30 to the new day', () => {
+  assert.equal(workDayOf(ist('2026-12-02', '00:10')), '2026-12-01');
+  assert.equal(workDayOf(ist('2026-12-02', '04:59')), '2026-12-01');
+  assert.equal(workDayOf(ist('2026-12-02', '05:30')), '2026-12-02');
+  const r = computeWorkTime(
+    [act('Asha', ist('2026-12-02', '00:10')), act('Asha', ist('2026-12-02', '00:14')), act('ravi', ist('2026-12-02', '05:30'))],
+    { from: '2026-12-01', to: '2026-12-02' },
+  );
+  assert.equal(rowFor(r, '2026-12-01', 'Asha').applications, 2);
+  assert.equal(rowFor(r, '2026-12-02', 'Ravi').applications, 1);
+});
+
+test('a shift that started the day before the range is left out, not cut in half', () => {
+  const times = [ist('2026-11-30', '21:00'), ist('2026-11-30', '23:30'), ist('2026-12-01', '01:00'), ist('2026-12-01', '03:00')];
+  const r = computeWorkTime(times.map((t) => act('Asha', t)), { from: '2026-12-01', to: '2026-12-01' });
+  assert.equal(r.days[0].rows.length, 0);
+});
+
+test('two shifts on one day: span counts each shift, not the hours between them', () => {
+  const times = [ist('2026-12-01', '09:00'), ist('2026-12-01', '09:10'), ist('2026-12-01', '19:00'), ist('2026-12-01', '19:10')];
+  const r = computeWorkTime(times.map((t) => act('Asha', t)), { from: '2026-12-01', to: '2026-12-01' });
+  const row = rowFor(r, '2026-12-01', 'Asha');
+  assert.equal(row.shifts, 2);
+  assert.equal(row.spanHours, round2(24 / 60));
+  assert.ok(row.flags.some((f) => f.kind === 'shifts' && f.count === 2));
+});
+
+// -- outliers -------------------------------------------------------------------
+
+test('a run of 5+ applies under 10 s apart is flagged as burst marking', () => {
+  const t0 = ist('2026-12-01', '10:00');
+  const burst = [0, 3, 6, 9, 12, 15].map((s) => t0 + s * 1000);
+  assert.equal(countBurstApplies(burst), 6);
+  assert.equal(countBurstApplies(burst.slice(0, 4)), 0, 'four quick applies is not a batch');
+  assert.equal(countBurstApplies([t0, t0 + 3000, t0 + 6000, t0 + 9000, t0 + 60000, t0 + 63000]), 0);
+  const r = computeWorkTime(burst.map((t) => act('Asha', t)), { from: '2026-12-01', to: '2026-12-01' });
+  assert.deepEqual(rowFor(r, '2026-12-01', 'Asha').flags.find((f) => f.kind === 'bursts'), { kind: 'bursts', count: 6 });
+});
+
+test('one apply an hour away from everything else is flagged as lone', () => {
+  const times = [ist('2026-12-01', '10:00'), ist('2026-12-01', '10:03'), ist('2026-12-01', '10:06'), ist('2026-12-01', '13:30')];
+  const r = computeWorkTime(times.map((t) => act('Asha', t)), { from: '2026-12-01', to: '2026-12-01' });
+  const row = rowFor(r, '2026-12-01', 'Asha');
+  assert.equal(row.loneApplies, 1);
+  assert.equal(row.sessionCount, 2);
+});
+
+test('deleted cards add time but not applications; client self-applies go to Others', () => {
+  const t0 = ist('2026-12-01', '10:00');
+  const r = computeWorkTime(
+    [act('Asha', t0), act('Asha', t0 + 2 * MIN, 'c1@example.com', false), act('user', t0, 'c9@example.com'), act('Ravi', t0, 'c2@example.com')],
+    { from: '2026-12-01', to: '2026-12-01' },
+  );
+  const row = rowFor(r, '2026-12-01', 'Asha');
+  assert.deepEqual([row.applications, row.applyClicks, row.deletedAfterApply], [1, 2, 1]);
+  assert.equal(row.activeHours, round2(4 / 60));
+  assert.deepEqual(r.days[0].others, { applications: 1, clients: 1 });
+  assert.equal(r.days[0].totals.clients, 3);
+  assert.equal(r.days[0].totals.applications, 2);
+  assert.equal(r.days[0].totals.applicationsWithOthers, 3);
+});
+
+test('range summary: totals and per-day averages across days worked', () => {
+  const acts = [];
+  for (const day of ['2026-12-01', '2026-12-02']) for (let m = 0; m < 30; m += 3) acts.push(act('Asha', ist(day, '10:00') + m * MIN));
+  acts.push(act('Ravi', ist('2026-12-02', '11:00')));
+  const r = computeWorkTime(acts, { from: '2026-12-01', to: '2026-12-02' });
+  const asha = r.summary.find((s) => s.name === 'Asha');
+  assert.equal(asha.daysWorked, 2);
+  assert.equal(asha.applications, 20);
+  assert.equal(asha.avgApplicationsPerDay, 10);
+  assert.equal(r.summary.find((s) => s.name === 'Ravi').daysWorked, 1);
+});
+
+// -- query ---------------------------------------------------------------------
+
+test('query: defaults to the current work day, which at 2 am IST is still yesterday', () => {
+  assert.deepEqual(parseWorkTimeQuery({}, new Date(ist('2026-12-03', '15:00'))), { from: '2026-12-03', to: '2026-12-03' });
+  assert.deepEqual(parseWorkTimeQuery({}, new Date(ist('2026-12-03', '02:00'))), { from: '2026-12-02', to: '2026-12-02' });
+  assert.deepEqual(parseWorkTimeQuery({ from: '2026-11-26', to: '2026-12-02' }, new Date(ist('2026-12-03', '15:00'))), { from: '2026-11-26', to: '2026-12-02' });
+});
+
+test('query: bad input gets a sentence back', () => {
+  const now = new Date(ist('2026-12-03', '15:00'));
+  for (const q of [{ from: '2026-02-31' }, { from: 'today' }, { from: '2026-12-02', to: '2026-12-01' }, { from: '2026-12-04' }, { from: '2026-10-01', to: '2026-12-01' }]) {
+    assert.ok(parseWorkTimeQuery(q, now).error, JSON.stringify(q));
+  }
+  assert.match(parseWorkTimeQuery({ from: '2026-10-01', to: '2026-12-01' }, now).error, new RegExp(String(MAX_RANGE_DAYS)));
+});
+
+// -- the route -------------------------------------------------------------------
+
+test('the route is admin only', () => {
+  const src = readFileSync(new URL('../index.js', import.meta.url), 'utf8');
+  assert.match(src, /app\.get\('\/api\/operations\/work-time', verifyToken, verifyAdmin, createWorkTimeHandler\(/);
+});
+
+let mongo;
+let server;
+let base;
+before(async () => {
+  mongo = await MongoMemoryServer.create({ instance: { launchTimeout: 60000 } });
+  await mongoose.connect(mongo.getUri());
+  const app = express();
+  app.get('/work-time', createWorkTimeHandler(() => mongoose.connection.db));
+  server = await new Promise((resolveListen) => {
+    const s = app.listen(0, () => resolveListen(s));
+  });
+  base = `http://127.0.0.1:${server.address().port}`;
+});
+after(async () => {
+  await new Promise((r) => server?.close(r));
+  await mongoose.disconnect();
+  await mongo?.stop();
+});
+
+const db = () => mongoose.connection.db;
+const job = (applierName, ms, o = {}) => ({
+  userID: 'c1@example.com',
+  appliedDate: appliedString(ms),
+  currentStatus: `applied by ${applierName}`,
+  timeline: ['Added', 'saved', `applied by ${applierName}`],
+  operatorEmail: 'user@flashfirehq', // overwritten by a later change: must not matter
+  jobDescription: 'x'.repeat(2000),
+  ...o,
+});
+
+beforeEach(async () => {
+  await db().collection('jobdbs').deleteMany({});
+  await db().collection('operations').deleteMany({});
+  await db().collection('operations').insertMany(OPS.map((o) => ({ ...o, password: 'not-a-real-hash', role: 'operations' })));
+});
+
+test('endpoint: one call returns the day, merged names, no job payload', async () => {
+  const t0 = ist('2026-12-01', '09:57');
+  await db().collection('jobdbs').insertMany([
+    job('Asha', t0),
+    job('asha', t0 + 3 * MIN, { userID: 'c2@example.com' }),
+    job('Asha', t0 + 6 * MIN, { currentStatus: 'interviewing by user', timeline: ['Added', 'applied by Asha', 'interviewing by user'] }),
+    job('Asha', t0 + 7 * MIN, { currentStatus: 'deleted by Asha', timeline: ['Added', 'applied by Asha', 'deleted by Asha'] }),
+    job('user', t0 + 8 * MIN, { userID: 'c3@example.com' }),
+    job('Ravi', ist('2026-11-30', '10:00')), // outside the day
+  ]);
+  const res = await fetch(`${base}/work-time?from=2026-12-01&to=2026-12-01`);
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.success, true);
+  assert.equal(body.days.length, 1);
+  const [day] = body.days;
+  assert.equal(day.rows.length, 1);
+  const row = day.rows[0];
+  assert.deepEqual([row.name, row.applications, row.applyClicks, row.clients], ['Asha', 3, 4, 2]);
+  assert.equal(row.firstAt, new Date(t0).toISOString());
+  assert.deepEqual(day.others, { applications: 1, clients: 1 });
+  assert.equal(body.method.idleGapMin, 15);
+  assert.ok(!JSON.stringify(body).includes('xxxxxxxx'), 'job descriptions never leave the server');
+});
+
+test('endpoint: 400 with a message for a bad range', async () => {
+  const res = await fetch(`${base}/work-time?from=2026-12-02&to=2026-12-01`);
+  assert.equal(res.status, 400);
+  const body = await res.json();
+  assert.equal(body.success, false);
+  assert.match(body.error, /on or after/);
+});
