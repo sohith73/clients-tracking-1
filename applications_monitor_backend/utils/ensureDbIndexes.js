@@ -35,6 +35,10 @@ export async function ensureDbIndexes() {
     // Serves the client-job-analysis "overall counts" group ({userID, currentStatus})
     // as a covered index scan — no document fetch over the whole collection.
     JobModel.collection.createIndex({ userID: 1, currentStatus: 1 }),
+    // Serves each client's first job (their Flashfire start) and the jobs added
+    // after a past range in utils/clientMails.js as covered scans. Already present
+    // in production; declared so it exists wherever this service runs.
+    JobModel.collection.createIndex({ userID: 1, _id: -1 }),
     // Serves the "jobs added per 22:00 IST window" aggregations in
     // utils/clientAddStats.js. createdByRole is the leading field so the ops-only
     // match is an index seek, and _id second so the window range bound
