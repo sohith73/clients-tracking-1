@@ -40,6 +40,24 @@ const AUTH_HEADERS = () => ({
 // Main client portal — used to deep-link a removed job card open (?jobId=<id>).
 const PORTAL_BASE = (import.meta.env.VITE_PORTAL_BASE || 'https://portal.flashfirejobs.com').replace(/\/+$/, '');
 
+// Second-stage screening flags (GET /ai-removed-jobs on the dashboard backend):
+// flagKind is 'threshold' (the posting looks closed or expired) or
+// 'location-mismatch'; flagLabel is the name to show for it.
+const FLAG_KIND_STYLE = {
+    threshold: 'bg-amber-100 text-amber-800',
+    'location-mismatch': 'bg-sky-100 text-sky-800',
+};
+
+/** The AI's reason for a flag, without repeating the label shown above it. */
+function flagReasonText(j) {
+    const reason = j.removalReason || j.secondJudgeReason || '';
+    if (!reason) return 'Flagged by AI';
+    const prefix = j.flagKind && j.flagLabel ? `${j.flagLabel}:` : '';
+    if (!prefix || !reason.toLowerCase().startsWith(prefix.toLowerCase())) return reason;
+    const rest = reason.slice(prefix.length).trim();
+    return rest ? rest.charAt(0).toUpperCase() + rest.slice(1) : reason;
+}
+
 // One build takes 90-150s server-side and bulkBuild now waits for each to
 // finish before starting the next, so the wall-clock cost is that per client.
 // The old copy quoted 15s each, which was the duration of the fire-and-forget
@@ -638,7 +656,7 @@ function ClientDetailPane({ row, onProfileChanged }) {
     // last build. autoBuildFiredRef stops repeat fires for the same entry.
     const [autoBuilding, setAutoBuilding] = useState(false);
     const autoBuildFiredRef = useRef(null);
-    // "See AI reasons to remove" modal — lists AI-removed jobs (top 5/page).
+    // "See AI flags" modal: jobs second-stage screening flagged for review (top 5/page).
     const [showAiRemoved, setShowAiRemoved] = useState(false);
     const [aiRemoved, setAiRemoved] = useState({ jobs: [], total: 0, totalPages: 1, page: 1 });
     const [aiRemovedLoading, setAiRemovedLoading] = useState(false);
@@ -1062,9 +1080,10 @@ function ClientDetailPane({ row, onProfileChanged }) {
                         {savingSources ? 'Saving…' : 'Save sources'}
                     </button>
                 </div>
-                {/* AI removal reasons — opens a modal listing jobs the second-stage
-                    screening (or exclusion AI) removed, with the reason + a deep
-                    link into the main portal job card. */}
+                {/* AI flags: opens a modal listing jobs second-stage screening
+                    flagged for review (closed or expired posting, location
+                    mismatch), with the reason, Keep / Remove, and a deep link
+                    into the main portal job card. */}
                 <div className="mt-4 pt-4 border-t border-slate-100 flex items-center justify-between gap-3 flex-wrap">
                     <button
                         type="button"
@@ -1598,7 +1617,7 @@ function ClientDetailPane({ row, onProfileChanged }) {
                 </div>
             )}
 
-            {/* AI removal reasons modal — top 5 per page, deep-links to portal */}
+            {/* AI flags modal: top 5 per page, deep-links to portal */}
             {showAiRemoved && (
                 <div
                     className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4"
@@ -1612,10 +1631,12 @@ function ClientDetailPane({ row, onProfileChanged }) {
                             <div>
                                 <h3 className="text-lg font-bold text-rose-800">🛡️ AI second-stage flags</h3>
                                 <p className="text-xs text-slate-600 mt-0.5">
-                                    {row.email} · {aiRemoved.total} job{aiRemoved.total === 1 ? '' : 's'} flagged by AI (kept — operator decides). Closed/expired postings are removed automatically and never listed here.
+                                    {row.email} · {aiRemoved.total} job{aiRemoved.total === 1 ? '' : 's'} flagged by AI. Closed or expired postings and location mismatches are flagged here for review; the card stays put until you keep or remove it.
                                 </p>
                             </div>
                             <button
+                                type="button"
+                                aria-label="Close"
                                 onClick={() => setShowAiRemoved(false)}
                                 className="text-slate-400 hover:text-slate-700 text-xl leading-none"
                             >
@@ -1647,8 +1668,13 @@ function ClientDetailPane({ row, onProfileChanged }) {
                                                 Open card ↗
                                             </a>
                                         </div>
+                                        {j.flagKind && j.flagLabel ? (
+                                            <span className={`mt-2 inline-block rounded-full px-2 py-0.5 text-[11px] font-semibold ${FLAG_KIND_STYLE[j.flagKind] || 'bg-slate-100 text-slate-700'}`}>
+                                                {j.flagLabel}
+                                            </span>
+                                        ) : null}
                                         <p className="mt-2 text-sm text-rose-700 bg-rose-50 border-l-4 border-rose-300 rounded-r px-3 py-2">
-                                            {j.removalReason || j.secondJudgeReason || 'Removed by AI'}
+                                            {flagReasonText(j)}
                                         </p>
                                         <div className="mt-1.5 flex items-center justify-between gap-3">
                                             <div className="flex items-center gap-3 text-[11px] text-slate-400">
