@@ -27,8 +27,8 @@
  *
  *   1. Shifts. An operator's applies are split wherever two of them are at
  *      least SHIFT_GAP apart (4 h). A shift belongs to the work day it starts
- *      in (05:00 to 05:00 IST), so 12:42 pm to 2:29 am the next morning is one
- *      shift on the first day. Gaps between 4 h and 8 h are rare in the data
+ *      in, so 12:42 pm to 2:29 am the next morning is one shift on the first
+ *      day. Gaps between 4 h and 8 h are rare in the data
  *      (18 of 31,553 in November), which is what makes 4 h a clean cut.
  *   2. Sessions. Inside a shift, a gap longer than IDLE_GAP (15 min) is a
  *      break. Gaps up to 15 min hold 96.7% of all consecutive-apply gaps; the
@@ -39,6 +39,13 @@
  *      of work rather than zero.
  *   4. Active time is the sum of session lengths. Span is first to last apply
  *      of each shift (plus the credit). Break time is span minus active time.
+ *
+ * DAY WINDOW
+ * ----------
+ * Operators keep different hours, so the caller picks which clock hours count
+ * as one work day (IST). The default is 08:00 to 03:00 the next morning. An
+ * apply outside every day's window is not counted at all, neither as time nor
+ * as an application. A window whose end equals its start is a full 24 h day.
  *
  * Everything here is pure, so it is unit tested without Mongo. loadWorkTime()
  * at the bottom does the one indexed read.
@@ -53,12 +60,12 @@ export const WORK_TIME_DEFAULTS = Object.freeze({
   idleGapMin: 15,
   shiftGapHours: 4,
   handlingMin: 2,
-  // A work day runs 05:00 to 05:00 IST. Shifts are found by gaps, not by the
-  // clock, and each one is credited to the work day it STARTS in. Starting
-  // the day at 5 am instead of midnight keeps a night owl's 00:10 start on the
-  // evening it belongs to: across November only 12 of 274 shifts started
-  // between midnight and 5 am, and none between 2 am and 6 am.
-  dayStartHour: 5,
+  // The work day window, IST: 08:00 to 03:00 the next morning (19 h). Shifts
+  // are found by gaps, not by the clock, and each one is credited to the work
+  // day it STARTS in, so a night owl's 00:10 apply stays on the evening it
+  // belongs to. Applies between 03:00 and 08:00 fall outside every window.
+  dayStartMin: 8 * 60,
+  dayWindowMin: 19 * 60,
   // Applies closer together than this are marked, not worked: nobody fills an
   // application in under 10 s, so a run of them is a batch being ticked off.
   burstGapSec: 10,
@@ -274,9 +281,47 @@ export function countBurstApplies(times, gapSec = WORK_TIME_DEFAULTS.burstGapSec
   return total;
 }
 
-/** The work day an apply or shift start belongs to: its IST date, with the day starting at dayStartHour. */
+/** The work day an apply or shift start belongs to: its IST date, with the day starting at dayStartMin. */
 export function workDayOf(ms, opts = WORK_TIME_DEFAULTS) {
-  return istYmd(ms - opts.dayStartHour * HOUR_MS);
+  return istYmd(ms - opts.dayStartMin * MIN_MS);
+}
+
+/** True when the apply falls inside its work day's window (dayStartMin plus dayWindowMin). */
+export function inDayWindow(ms, opts = WORK_TIME_DEFAULTS) {
+  const sinceStart = (((ms + IST_OFFSET_MS - opts.dayStartMin * MIN_MS) % DAY_MS) + DAY_MS) % DAY_MS;
+  return sinceStart < opts.dayWindowMin * MIN_MS;
+}
+
+const HHMM_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
+
+export const DEFAULT_DAY_WINDOW = Object.freeze({ start: '08:00', end: '03:00' });
+
+const hhmm = (min) => `${String(Math.floor(min / 60)).padStart(2, '0')}:${String(min % 60).padStart(2, '0')}`;
+
+/**
+ * "HH:MM" start and end (IST, 24 h) -> { dayStartMin, dayWindowMin }, or null
+ * when either is malformed. An end at or before the start is the next morning;
+ * an end equal to the start is a full 24 h day.
+ */
+export function parseDayWindow(start = DEFAULT_DAY_WINDOW.start, end = DEFAULT_DAY_WINDOW.end) {
+  const a = HHMM_RE.exec(String(start));
+  const b = HHMM_RE.exec(String(end));
+  if (!a || !b) return null;
+  const startMin = Number(a[1]) * 60 + Number(a[2]);
+  const endMin = Number(b[1]) * 60 + Number(b[2]);
+  const len = (endMin - startMin + 1440) % 1440;
+  return { dayStartMin: startMin, dayWindowMin: len === 0 ? 1440 : len };
+}
+
+/** The window as the API reports it. */
+export function describeDayWindow(opts = WORK_TIME_DEFAULTS) {
+  const endMin = (opts.dayStartMin + opts.dayWindowMin) % 1440;
+  return {
+    start: hhmm(opts.dayStartMin),
+    end: hhmm(endMin),
+    hours: round(opts.dayWindowMin / 60, 2),
+    overnight: opts.dayStartMin + opts.dayWindowMin > 1440,
+  };
 }
 
 /**
@@ -384,6 +429,8 @@ export function computeWorkTime(actions, { from, to }, opts = WORK_TIME_DEFAULTS
   const people = new Map();
   for (const a of actions) {
     if (!Number.isFinite(a.at)) continue;
+    // Outside the chosen hours: not part of any work day.
+    if (!inDayWindow(a.at, opts)) continue;
     if (a.person.other) {
       // Client self-applies and unattributed applies: counted, never timed.
       const i = dayIndex.get(workDayOf(a.at, opts));
@@ -452,7 +499,8 @@ export function computeWorkTime(actions, { from, to }, opts = WORK_TIME_DEFAULTS
       idleGapMin: opts.idleGapMin,
       shiftGapHours: opts.shiftGapHours,
       handlingMin: opts.handlingMin,
-      dayStartHour: opts.dayStartHour,
+      dayStartHour: Math.floor(opts.dayStartMin / 60),
+      dayWindow: describeDayWindow(opts),
       burstGapSec: opts.burstGapSec,
       burstMinRun: opts.burstMinRun,
       loneGapMin: opts.loneGapMin,
@@ -519,12 +567,16 @@ export function summarizeRange(days) {
 // --------------------------------------------------------------- query -----
 
 /**
- * Validate ?from=&to= (work days, YYYY-MM-DD). Defaults to the current work
+ * Validate ?from=&to= (work days, YYYY-MM-DD) and ?start=&end= (the day
+ * window, HH:MM IST, default 08:00 to 03:00). Defaults to the current work
  * day, which at 2 am is still yesterday. The range is capped so a request can
  * never pull a quarter of applies into memory.
  */
 export function parseWorkTimeQuery(query = {}, now = new Date()) {
-  const today = workDayOf(now.getTime());
+  const dayWindow = parseDayWindow(query.start || DEFAULT_DAY_WINDOW.start, query.end || DEFAULT_DAY_WINDOW.end);
+  if (!dayWindow) return { error: 'start and end must be times in HH:MM form, for example 08:00 and 03:00' };
+  const opts = { ...WORK_TIME_DEFAULTS, ...dayWindow };
+  const today = workDayOf(now.getTime(), opts);
   const from = query.from ? String(query.from) : today;
   const to = query.to ? String(query.to) : from;
   if (istDayStartMs(from) == null) return { error: 'from must be a real date in YYYY-MM-DD form' };
@@ -533,7 +585,7 @@ export function parseWorkTimeQuery(query = {}, now = new Date()) {
   if (to > today) return { error: 'to cannot be in the future' };
   const span = daysBetween(from, to).length;
   if (span > MAX_RANGE_DAYS) return { error: `Pick at most ${MAX_RANGE_DAYS} days` };
-  return { from, to };
+  return { from, to, opts };
 }
 
 /**
@@ -602,7 +654,7 @@ export function createWorkTimeHandler(getDb) {
     const parsed = parseWorkTimeQuery(req.query);
     if (parsed.error) return res.status(400).json({ success: false, error: parsed.error });
     try {
-      return res.json(await loadWorkTime(getDb(), parsed));
+      return res.json(await loadWorkTime(getDb(), { from: parsed.from, to: parsed.to }, parsed.opts));
     } catch (error) {
       console.error('Error in operator work time:', error);
       return res.status(500).json({ success: false, error: 'Could not load operator work time' });

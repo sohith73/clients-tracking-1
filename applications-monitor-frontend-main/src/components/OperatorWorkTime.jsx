@@ -3,7 +3,9 @@
 // How long each operator actually worked, from the time they marked each
 // card Applied: work hours leave out breaks (any gap over 15 min), and a shift
 // that runs past midnight stays on the day it started. One request per view:
-// GET /api/operations/work-time?from=&to=. The maths is server side, in
+// GET /api/operations/work-time?from=&to=&start=&end=. A work day is the
+// chosen IST window (default 08:00 to 03:00 next morning); applies outside it
+// are not counted. The maths is server side, in
 // applications_monitor_backend/utils/operatorWorkTime.js.
 
 import React, { useEffect, useMemo, useState } from 'react';
@@ -11,12 +13,27 @@ import { apiFetch, getCached, isAbortError } from '../utils/apiClient';
 
 const TZ = 'Asia/Kolkata';
 const IST_OFFSET_MS = 330 * 60 * 1000;
-const DAY_START_HOUR = 5; // a work day runs 05:00 to 05:00 IST, same as the server
-const HOUR_MS = 60 * 60 * 1000;
+const MIN_MS = 60 * 1000;
+const DEFAULT_START = '08:00';
+const DEFAULT_END = '03:00';
+const HHMM = /^([01]\d|2[0-3]):([0-5]\d)$/;
 
-/** The work day "now" is in: before 5 am IST it is still yesterday. */
-function currentWorkDay(now = Date.now()) {
-  return new Date(now + IST_OFFSET_MS - DAY_START_HOUR * HOUR_MS).toISOString().slice(0, 10);
+const toMinutes = (hhmm) => {
+  const [h, m] = hhmm.split(':').map(Number);
+  return h * 60 + m;
+};
+
+/** Window from start/end "HH:MM": end <= start runs into the next morning. */
+function makeWindow(start, end) {
+  const startMin = toMinutes(start);
+  const endMin = toMinutes(end);
+  const lengthMin = endMin > startMin ? endMin - startMin : endMin - startMin + 24 * 60;
+  return { start, end, startMin, lengthMin, overnight: endMin <= startMin };
+}
+
+/** The work day "now" is in: the IST date of (now - start time). */
+function currentWorkDay(startMin, now = Date.now()) {
+  return new Date(now + IST_OFFSET_MS - startMin * MIN_MS).toISOString().slice(0, 10);
 }
 
 function shiftDay(day, delta) {
@@ -47,6 +64,21 @@ function fmtHourLabel(h) {
   return `${hh % 12 === 0 ? 12 : hh % 12} ${suffix}`;
 }
 
+/** Minutes after midnight as "8 am" or "8:30 am". */
+function fmtClock(min) {
+  const m = ((Math.round(min) % 1440) + 1440) % 1440;
+  const h = Math.floor(m / 60);
+  const mm = m % 60;
+  const label = fmtHourLabel(h);
+  return mm ? label.replace(' ', `:${String(mm).padStart(2, '0')} `) : label;
+}
+
+/** "8 am to 3 am next day" */
+function describeWindow(w) {
+  const endText = fmtClock(w.startMin + w.lengthMin);
+  return `${fmtClock(w.startMin)} to ${endText}${w.overnight ? ' next day' : ''}`;
+}
+
 const fmtHours = (h) => (h == null ? '-' : `${h.toFixed(1)} h`);
 const fmtNum = (n, dp = 1) => (n == null ? '-' : Number(n).toFixed(dp));
 
@@ -56,8 +88,8 @@ const PRESETS = [
   { key: 'week', label: 'Last 7 days' },
 ];
 
-function rangeFor(preset, pickedDay) {
-  const today = currentWorkDay();
+function rangeFor(preset, pickedDay, startMin) {
+  const today = currentWorkDay(startMin);
   if (preset === 'yesterday') return { from: shiftDay(today, -1), to: shiftDay(today, -1) };
   if (preset === 'week') return { from: shiftDay(today, -6), to: today };
   if (preset === 'day' && pickedDay) return { from: pickedDay, to: pickedDay };
@@ -175,17 +207,26 @@ function Flags({ flags }) {
 
 // --------------------------------------------------------------- timeline ----
 
-/** Sessions on a 05:00 to 05:00 bar for the row's work day. */
-function SessionTimeline({ row }) {
-  const dayStart = Date.parse(`${row.date}T00:00:00Z`) - IST_OFFSET_MS + DAY_START_HOUR * HOUR_MS;
-  const span = 24 * HOUR_MS;
+/** Tick offsets in hours: every 3 h, plus the window end. */
+function windowTicks(lengthH) {
+  const ticks = [];
+  for (let t = 0; t < lengthH - 1.5; t += 3) ticks.push(t);
+  ticks.push(lengthH);
+  return ticks;
+}
+
+/** Sessions on a bar covering the row's work day window. */
+function SessionTimeline({ row, win }) {
+  const dayStart = Date.parse(`${row.date}T00:00:00Z`) - IST_OFFSET_MS + win.startMin * MIN_MS;
+  const lengthH = win.lengthMin / 60;
+  const span = win.lengthMin * MIN_MS;
   const pct = (iso) => Math.min(100, Math.max(0, ((Date.parse(iso) - dayStart) / span) * 100));
-  const ticks = [0, 3, 6, 9, 12, 15, 18, 21, 24];
+  const ticks = windowTicks(lengthH);
   return (
     <div>
       <div className="relative h-7 rounded-md bg-slate-100 border border-slate-200" role="img" aria-label={`${row.sessionCount} work sessions between ${fmtTime(row.firstAt)} and ${fmtTime(row.lastAt)}`}>
         {ticks.slice(1, -1).map((t) => (
-          <span key={t} aria-hidden="true" className="absolute top-0 bottom-0 w-px bg-slate-200" style={{ left: `${(t / 24) * 100}%` }} />
+          <span key={t} aria-hidden="true" className="absolute top-0 bottom-0 w-px bg-slate-200" style={{ left: `${(t / lengthH) * 100}%` }} />
         ))}
         {row.sessions.map((s) => {
           const left = pct(s.startAt);
@@ -204,10 +245,10 @@ function SessionTimeline({ row }) {
         {ticks.map((t) => (
           <span
             key={t}
-            className={`absolute whitespace-nowrap ${t === 0 ? '' : t === 24 ? '-translate-x-full' : '-translate-x-1/2'}`}
-            style={{ left: `${(t / 24) * 100}%` }}
+            className={`absolute whitespace-nowrap ${t === 0 ? '' : t === lengthH ? '-translate-x-full' : '-translate-x-1/2'}`}
+            style={{ left: `${(t / lengthH) * 100}%` }}
           >
-            {fmtHourLabel(DAY_START_HOUR + t)}
+            {fmtClock(win.startMin + t * 60)}
           </span>
         ))}
       </div>
@@ -215,7 +256,7 @@ function SessionTimeline({ row }) {
   );
 }
 
-function RowDetails({ row }) {
+function RowDetails({ row, win }) {
   const facts = [
     ['Longest session', `${row.longestSessionMin} min`],
     ['Median gap between applies', row.medianGapMin == null ? '-' : `${fmtNum(row.medianGapMin)} min`],
@@ -225,7 +266,7 @@ function RowDetails({ row }) {
   ];
   return (
     <div className="px-4 py-4 space-y-4">
-      <SessionTimeline row={row} />
+      <SessionTimeline row={row} win={win} />
       <dl className="grid grid-cols-2 md:grid-cols-5 gap-3">
         {facts.map(([k, v]) => (
           <div key={k} className="rounded-lg border border-slate-200 bg-white px-3 py-2">
@@ -247,7 +288,7 @@ function RowDetails({ row }) {
 
 // ------------------------------------------------------------------ tables ----
 
-function DayTable({ day }) {
+function DayTable({ day, win }) {
   const { sorted, sort, toggle } = useSorted(day.rows, DAY_COLUMNS);
   const [open, setOpen] = useState(() => new Set());
   const flip = (key) =>
@@ -310,7 +351,7 @@ function DayTable({ day }) {
                 {isOpen && (
                   <tr id={detailId} className="bg-slate-50/70">
                     <td colSpan={DAY_COLUMNS.length} className="p-0">
-                      <RowDetails row={r} />
+                      <RowDetails row={r} win={win} />
                     </td>
                   </tr>
                 )}
@@ -409,35 +450,64 @@ export default function OperatorWorkTime() {
   const [preset, setPreset] = useState('today');
   const [pickedDay, setPickedDay] = useState('');
   const [weekView, setWeekView] = useState('days');
-  const [state, setState] = useState({ status: 'loading', data: null, error: '' });
+  const [state, setState] = useState({ status: 'loading', data: null, key: '', error: '' });
+  // Raw input text, and the last complete HH:MM used for fetching.
+  const [startRaw, setStartRaw] = useState(DEFAULT_START);
+  const [endRaw, setEndRaw] = useState(DEFAULT_END);
+  const [winInput, setWinInput] = useState({ start: DEFAULT_START, end: DEFAULT_END });
+  const [win, setWin] = useState(() => makeWindow(DEFAULT_START, DEFAULT_END));
 
-  const { from, to } = rangeFor(preset, pickedDay);
+  // Short debounce so stepping through hours does not fire a request each time.
+  useEffect(() => {
+    if (winInput.start === win.start && winInput.end === win.end) return undefined;
+    const id = setTimeout(() => setWin(makeWindow(winInput.start, winInput.end)), 400);
+    return () => clearTimeout(id);
+  }, [winInput, win.start, win.end]);
+
+  const onTimeChange = (which, value) => {
+    (which === 'start' ? setStartRaw : setEndRaw)(value);
+    if (HHMM.test(value)) setWinInput((w) => ({ ...w, [which]: value }));
+  };
+  const isDefaultWindow = startRaw === DEFAULT_START && endRaw === DEFAULT_END && win.start === DEFAULT_START && win.end === DEFAULT_END;
+  const resetWindow = () => {
+    setStartRaw(DEFAULT_START);
+    setEndRaw(DEFAULT_END);
+    setWinInput({ start: DEFAULT_START, end: DEFAULT_END });
+    setWin(makeWindow(DEFAULT_START, DEFAULT_END));
+  };
+
+  const { from, to } = rangeFor(preset, pickedDay, win.startMin);
   const isRange = from !== to;
+  const path = `/api/operations/work-time?from=${from}&to=${to}&start=${win.start}&end=${win.end}`;
 
   useEffect(() => {
     const ctrl = new AbortController();
-    setState((s) => ({ status: 'loading', data: s.data, error: '' }));
-    const path = `/api/operations/work-time?from=${from}&to=${to}`;
+    setState((s) => ({ ...s, status: 'loading', error: '' }));
     // Past days do not change; today does, so it is cached only briefly. The
     // request itself is not aborted: getCached shares one in-flight promise per
     // key, and aborting it would hand the next caller (StrictMode's second
     // effect, or a quick click back) an already-cancelled request. A stale
     // answer is dropped below instead.
-    const ttl = to < currentWorkDay() ? 10 * 60_000 : 30_000;
+    const ttl = to < currentWorkDay(win.startMin) ? 10 * 60_000 : 30_000;
     getCached(path, () => apiFetch(path), { ttl })
       .then((data) => {
-        if (!ctrl.signal.aborted) setState({ status: 'ready', data, error: '' });
+        if (!ctrl.signal.aborted) setState({ status: 'ready', data, key: path, error: '' });
       })
       .catch((err) => {
         if (isAbortError(err) || ctrl.signal.aborted) return;
         const msg = err.status === 403 ? 'Only admins can see work time.' : err.message || 'Could not load work time.';
-        setState({ status: 'error', data: null, error: msg });
+        setState({ status: 'error', data: null, key: '', error: msg });
       });
     return () => ctrl.abort();
-  }, [from, to]);
+  }, [path, to, win.startMin]);
 
-  const data = state.data && state.data.from === from && state.data.to === to ? state.data : null;
+  const data = state.data && state.key === path ? state.data : null;
   const daysDesc = data ? [...data.days].reverse() : [];
+
+  // The server's window wins when it reports one.
+  const serverWin = data?.method?.dayWindow;
+  const shownWin = serverWin && HHMM.test(serverWin.start) && HHMM.test(serverWin.end) ? makeWindow(serverWin.start, serverWin.end) : win;
+  const windowText = describeWindow(shownWin);
 
   const headline = useMemo(() => {
     if (!data) return null;
@@ -474,7 +544,7 @@ export default function OperatorWorkTime() {
             <input
               type="date"
               value={preset === 'day' ? pickedDay : ''}
-              max={currentWorkDay()}
+              max={currentWorkDay(win.startMin)}
               onChange={(e) => {
                 setPickedDay(e.target.value);
                 setPreset(e.target.value ? 'day' : 'today');
@@ -482,6 +552,34 @@ export default function OperatorWorkTime() {
               className="px-3 py-2 border border-slate-300 rounded-lg text-sm font-normal text-slate-800 bg-white shadow-sm focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500"
             />
           </label>
+          <div className="flex flex-wrap items-end gap-3" role="group" aria-label="Work day window, IST">
+            {[
+              ['start', 'Day starts', startRaw],
+              ['end', 'Day ends', endRaw],
+            ].map(([which, label, value]) => (
+              <label key={which} className="flex flex-col text-xs font-semibold text-slate-600">
+                <span className="mb-1">{label}</span>
+                <input
+                  type="time"
+                  step={60}
+                  required
+                  value={value}
+                  aria-invalid={!HHMM.test(value)}
+                  onChange={(e) => onTimeChange(which, e.target.value)}
+                  className="px-3 py-2 border border-slate-300 rounded-lg text-sm font-normal text-slate-800 bg-white shadow-sm focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500"
+                />
+              </label>
+            ))}
+            {!isDefaultWindow && (
+              <button
+                type="button"
+                onClick={resetWindow}
+                className="px-3 py-2 rounded-lg text-sm font-medium text-slate-600 border border-transparent hover:bg-slate-100 hover:text-slate-900 transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+              >
+                Reset
+              </button>
+            )}
+          </div>
           {isRange && (
             <div className="ml-auto flex gap-2" role="group" aria-label="Week view">
               <button type="button" aria-pressed={weekView === 'days'} onClick={() => setWeekView('days')} className={btn(weekView === 'days')}>
@@ -495,7 +593,7 @@ export default function OperatorWorkTime() {
         </div>
         <p className="mt-4 text-sm text-slate-600">
           {isRange ? `${prettyDay(from)} to ${prettyDay(to)}` : prettyDay(from)}
-          <span className="text-slate-400"> · work day runs 5 am to 5 am IST</span>
+          <span className="text-slate-400"> · work day runs {windowText}, IST</span>
         </p>
       </div>
 
@@ -535,7 +633,7 @@ export default function OperatorWorkTime() {
                   <h3 className="text-lg font-semibold text-slate-900">{prettyDay(d.date)}</h3>
                   {d.rows.length > 0 && <p className="text-xs text-slate-500">Click a name to see their sessions</p>}
                 </div>
-                <DayTable day={d} />
+                <DayTable day={d} win={shownWin} />
               </div>
             ))
           )}
@@ -550,7 +648,10 @@ export default function OperatorWorkTime() {
                 A gap of more than {data.method.idleGapMin} min between applications is a break. Each run of work gets {data.method.handlingMin} min added for the first application, so one application on its own still counts as some work.
               </p>
               <p>
-                A gap of {data.method.shiftGapHours} hours or more starts a new shift. A shift counts on the day it starts, with the day starting at {data.method.dayStartHour} am, so working 1 pm to 2 am is one shift.
+                Each work day runs {windowText}, IST. Applications marked outside that window are not counted at all, in hours or in totals.
+              </p>
+              <p>
+                A gap of {data.method.shiftGapHours} hours or more starts a new shift. A shift counts on the work day it starts in, so a shift that runs past midnight inside the window stays on that day.
               </p>
               <p>Applications only count cards still in Applied, Interviewing, Rejected or Offer, the same as the Applications view. Cards deleted right after applying still count toward time.</p>
               <p className="text-slate-500">
