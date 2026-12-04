@@ -256,7 +256,121 @@ function SessionTimeline({ row, win }) {
   );
 }
 
-function RowDetails({ row, win }) {
+// ---------------------------------------------------------- apply timing ----
+
+const TIMING_VISIBLE_ROWS = 15;
+
+/** Minutes as "4.2 min" or, past an hour, "1 h 12 min". */
+function fmtTook(min) {
+  if (min == null) return '-';
+  if (min < 60) return `${fmtNum(min)} min`;
+  const h = Math.floor(min / 60);
+  const m = Math.round(min - h * 60);
+  return m ? `${h} h ${m} min` : `${h} h`;
+}
+
+const fmtTimeOrDash = (iso) => (iso ? fmtTime(iso) : '-');
+
+function timingSummary(t) {
+  const parts = [];
+  if (t.medianMin != null) parts.push(`Median ${fmtNum(t.medianMin)} min from resume download to applied`);
+  parts.push(`${t.measured} measured`);
+  if (t.long) parts.push(`${t.long} over 1 h`);
+  if (t.noStart) parts.push(`${t.noStart} with no start recorded`);
+  return parts.join(' · ');
+}
+
+const TIMING_ROW_STYLE = {
+  measured: 'text-slate-700',
+  long: 'bg-amber-50 text-amber-800',
+  'no-start': 'text-slate-400',
+};
+
+/**
+ * How long each apply took from resume download (or first card open). Shown
+ * apart from work hours and never changes them.
+ */
+function ApplyTiming({ row, timingLive }) {
+  const [showAll, setShowAll] = useState(false);
+  const t = row.timing;
+  const heading = <h4 className="text-sm font-semibold text-slate-800">Application timing</h4>;
+
+  if (!timingLive || !t) {
+    return (
+      <section aria-label="Application timing" className="space-y-1">
+        {heading}
+        <p className="text-xs text-slate-500">Timing starts once the dashboard update is live; older applications have no open or download time.</p>
+      </section>
+    );
+  }
+
+  const list = row.applyTimes;
+  const visible = list && !showAll ? list.slice(0, TIMING_VISIBLE_ROWS) : list;
+  const th = 'px-3 py-2 text-left text-[11px] font-semibold uppercase text-slate-500 whitespace-nowrap';
+  const td = 'px-3 py-1.5 text-xs tabular-nums whitespace-nowrap';
+
+  return (
+    <section aria-label="Application timing" className="space-y-2">
+      {heading}
+      <p className="text-xs text-slate-600 tabular-nums">{timingSummary(t)}</p>
+      {list ? (
+        list.length > 0 && (
+          <div className="overflow-x-auto rounded-lg border border-slate-200 bg-white">
+            <table className="w-full">
+              <thead className="bg-slate-50">
+                <tr>
+                  <th scope="col" className={th}>Applied</th>
+                  <th scope="col" className={th}>Opened</th>
+                  <th scope="col" className={th}>Resume downloaded</th>
+                  <th scope="col" className={`${th} text-right`}>Took</th>
+                  <th scope="col" className={th}>Job</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {visible.map((a, i) => (
+                  <tr key={`${a.appliedAt}-${a.jobId || i}`} className={TIMING_ROW_STYLE[a.status] || TIMING_ROW_STYLE.measured}>
+                    <td className={td}>{fmtTime(a.appliedAt)}</td>
+                    <td className={td}>{fmtTimeOrDash(a.openedAt)}</td>
+                    <td className={td}>{fmtTimeOrDash(a.downloadedAt)}</td>
+                    <td className={`${td} text-right font-medium`} title={a.status === 'long' ? 'Over 1 h, so it is left out of the median' : undefined}>
+                      {a.status === 'no-start' ? 'not recorded' : fmtTook(a.tookMin)}
+                    </td>
+                    <td className="px-3 py-1.5 text-xs max-w-xs truncate" title={[a.company, a.title].filter(Boolean).join(', ')}>
+                      {a.company || a.title ? (
+                        <>
+                          <span className="font-medium">{a.company || '-'}</span>
+                          {a.title ? <span className={a.status === 'no-start' ? '' : 'text-slate-500'}>, {a.title}</span> : null}
+                        </>
+                      ) : (
+                        '-'
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            {list.length > TIMING_VISIBLE_ROWS && (
+              <div className="border-t border-slate-100 px-3 py-2">
+                <button
+                  type="button"
+                  onClick={() => setShowAll((v) => !v)}
+                  aria-expanded={showAll}
+                  className="text-xs font-medium text-indigo-700 rounded hover:text-indigo-900 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+                >
+                  {showAll ? `Show first ${TIMING_VISIBLE_ROWS}` : `Show all ${list.length}`}
+                </button>
+              </div>
+            )}
+          </div>
+        )
+      ) : (
+        <p className="text-xs text-slate-400">Pick a single day to see each application.</p>
+      )}
+    </section>
+  );
+}
+
+function RowDetails({ row, win, timingLive }) {
   const facts = [
     ['Longest session', `${row.longestSessionMin} min`],
     ['Median gap between applies', row.medianGapMin == null ? '-' : `${fmtNum(row.medianGapMin)} min`],
@@ -267,6 +381,7 @@ function RowDetails({ row, win }) {
   return (
     <div className="px-4 py-4 space-y-4">
       <SessionTimeline row={row} win={win} />
+      <ApplyTiming row={row} timingLive={timingLive} />
       <dl className="grid grid-cols-2 md:grid-cols-5 gap-3">
         {facts.map(([k, v]) => (
           <div key={k} className="rounded-lg border border-slate-200 bg-white px-3 py-2">
@@ -288,7 +403,7 @@ function RowDetails({ row, win }) {
 
 // ------------------------------------------------------------------ tables ----
 
-function DayTable({ day, win }) {
+function DayTable({ day, win, timingLive }) {
   const { sorted, sort, toggle } = useSorted(day.rows, DAY_COLUMNS);
   const [open, setOpen] = useState(() => new Set());
   const flip = (key) =>
@@ -351,7 +466,7 @@ function DayTable({ day, win }) {
                 {isOpen && (
                   <tr id={detailId} className="bg-slate-50/70">
                     <td colSpan={DAY_COLUMNS.length} className="p-0">
-                      <RowDetails row={r} win={win} />
+                      <RowDetails row={r} win={win} timingLive={timingLive} />
                     </td>
                   </tr>
                 )}
@@ -503,6 +618,9 @@ export default function OperatorWorkTime() {
 
   const data = state.data && state.key === path ? state.data : null;
   const daysDesc = data ? [...data.days].reverse() : [];
+  // Until the dashboard stamps card opens and downloads, no apply has a start,
+  // so every timing section says so once instead of a row of zeros.
+  const timingLive = Boolean(data?.days.some((d) => d.rows.some((r) => r.timing && r.timing.measured + r.timing.long > 0)));
 
   // The server's window wins when it reports one.
   const serverWin = data?.method?.dayWindow;
@@ -633,7 +751,7 @@ export default function OperatorWorkTime() {
                   <h3 className="text-lg font-semibold text-slate-900">{prettyDay(d.date)}</h3>
                   {d.rows.length > 0 && <p className="text-xs text-slate-500">Click a name to see their sessions</p>}
                 </div>
-                <DayTable day={d} win={shownWin} />
+                <DayTable day={d} win={shownWin} timingLive={timingLive} />
               </div>
             ))
           )}
@@ -654,6 +772,9 @@ export default function OperatorWorkTime() {
                 A gap of {data.method.shiftGapHours} hours or more starts a new shift. A shift counts on the work day it starts in, so a shift that runs past midnight inside the window stays on that day.
               </p>
               <p>Applications only count cards still in Applied, Interviewing, Rejected or Offer, the same as the Applications view. Cards deleted right after applying still count toward time.</p>
+              <p>
+                Application timing, under each person&apos;s sessions, is how long each application took: from the resume download to Applied, or from the first time the card was opened when there was no download. Anything over 1 hour is shown but left out of the median, since the card most likely sat open through a break. Timing is separate and does not change work hours.
+              </p>
               <p className="text-slate-500">
                 What this cannot see: time spent before marking (an intern who applies to ten jobs and then marks them all at once shows up as a burst), and work that never ends in an apply.
               </p>

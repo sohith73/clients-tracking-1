@@ -47,6 +47,23 @@
  * apply outside every day's window is not counted at all, neither as time nor
  * as an application. A window whose end equals its start is a full 24 h day.
  *
+ * APPLICATION TIMING
+ * ------------------
+ * Separate from the work hours above, and never feeding them. The dashboard
+ * backend stamps `opsTiming` on a job card: `firstOpenedAt` the first time an
+ * operator opens it (never overwritten) and `downloadedAt` the operator's
+ * latest resume download before the apply. Cards applied before that update
+ * have neither. Per apply:
+ *
+ *   - start is downloadedAt, or firstOpenedAt when there was no download.
+ *   - A start after the apply is not usable (the card was reopened later).
+ *     appliedDate only has whole seconds, so a start inside the same second
+ *     still counts.
+ *   - took = apply minus start. Up to TIMING_LONG_MIN (60 min) is measured;
+ *     longer is shown as 'long' but kept out of the median, because a card
+ *     opened in the morning and applied after lunch says nothing about how
+ *     long the application took.
+ *
  * Everything here is pure, so it is unit tested without Mongo. loadWorkTime()
  * at the bottom does the one indexed read.
  */
@@ -76,6 +93,9 @@ export const WORK_TIME_DEFAULTS = Object.freeze({
 });
 
 export const MAX_RANGE_DAYS = 31;
+
+/** An apply that took longer than this from its start is 'long', not measured. */
+export const TIMING_LONG_MIN = 60;
 
 const DAY_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 
@@ -230,6 +250,15 @@ const median = (xs) => {
   const s = [...xs].sort((a, b) => a - b);
   const mid = s.length >> 1;
   return s.length % 2 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
+};
+
+/** Linear-interpolated quantile of an already sorted array; q = 0.5 matches median(). */
+const quantileSorted = (s, q) => {
+  if (!s.length) return null;
+  const pos = (s.length - 1) * q;
+  const lo = Math.floor(pos);
+  const hi = Math.ceil(pos);
+  return s[lo] + (s[hi] - s[lo]) * (pos - lo);
 };
 
 const round = (x, dp = 1) => (x == null || !Number.isFinite(x) ? null : Math.round(x * 10 ** dp) / 10 ** dp);
@@ -410,6 +439,66 @@ export function summarizeDay(actions, opts = WORK_TIME_DEFAULTS, { prevAt = null
   };
 }
 
+// -------------------------------------------------------------- timing -----
+
+/** A Date, ISO string or epoch ms -> epoch ms, or null. */
+function toMs(v) {
+  if (v == null || v === '') return null;
+  const t = v instanceof Date ? v.getTime() : typeof v === 'number' ? v : Date.parse(String(v));
+  return Number.isFinite(t) ? t : null;
+}
+
+const isoOrNull = (ms) => (ms == null ? null : new Date(ms).toISOString());
+
+/**
+ * How long one apply took from its start. See APPLICATION TIMING above.
+ *
+ * @param {{ at: number, openedAt?: number|null, downloadedAt?: number|null }} a
+ * @returns {{ tookMin: number|null, status: 'measured'|'long'|'no-start' }}
+ */
+export function classifyApplyTiming(a, longMin = TIMING_LONG_MIN) {
+  const start = a.downloadedAt ?? a.openedAt ?? null;
+  // appliedDate is truncated to the second, so allow the rest of that second.
+  if (start == null || start > a.at + 999) return { tookMin: null, status: 'no-start' };
+  const tookMin = Math.max(0, a.at - start) / MIN_MS;
+  return { tookMin, status: tookMin <= longMin ? 'measured' : 'long' };
+}
+
+/**
+ * Timing for one operator's day. `timing` is always there; `applyTimes` is the
+ * per-apply list when `withList`, else null (multi-day ranges stay small).
+ *
+ * @param {{ at: number, client?: string, openedAt?: number|null, downloadedAt?: number|null, company?: string, title?: string, jobId?: string }[]} items
+ */
+export function summarizeTiming(items, { withList = false, longMin = TIMING_LONG_MIN } = {}) {
+  const sorted = [...items].sort((x, y) => x.at - y.at);
+  const classified = sorted.map((a) => ({ a, ...classifyApplyTiming(a, longMin) }));
+  const measuredMins = classified.filter((c) => c.status === 'measured').map((c) => c.tookMin).sort((x, y) => x - y);
+  const timing = {
+    measured: measuredMins.length,
+    long: classified.filter((c) => c.status === 'long').length,
+    noStart: classified.filter((c) => c.status === 'no-start').length,
+    medianMin: round(quantileSorted(measuredMins, 0.5), 1),
+    p75Min: round(quantileSorted(measuredMins, 0.75), 1),
+    fastest: round(measuredMins.length ? measuredMins[0] : null, 1),
+    slowest: round(measuredMins.length ? measuredMins[measuredMins.length - 1] : null, 1),
+  };
+  const applyTimes = withList
+    ? classified.map(({ a, tookMin, status }) => ({
+        appliedAt: new Date(a.at).toISOString(),
+        openedAt: isoOrNull(a.openedAt ?? null),
+        downloadedAt: isoOrNull(a.downloadedAt ?? null),
+        tookMin: round(tookMin, 1),
+        status,
+        company: a.company || '',
+        title: a.title || '',
+        client: a.client || '',
+        jobId: a.jobId || '',
+      }))
+    : null;
+  return { timing, applyTimes };
+}
+
 /**
  * The whole report from resolved apply actions.
  *
@@ -417,7 +506,11 @@ export function summarizeDay(actions, opts = WORK_TIME_DEFAULTS, { prevAt = null
  * started the evening before is recognised (and left out) and a shift that
  * runs past midnight on the last day is kept whole.
  *
- * @param {{ person: ReturnType<ReturnType<typeof makeOperatorResolver>>, at: number, client: string, counted?: boolean }[]} actions
+ * Timing fields (openedAt, downloadedAt as epoch ms; company, title, jobId)
+ * are optional on each action; without them every apply is 'no-start'.
+ * Per-apply lists are only built when the range is a single day.
+ *
+ * @param {{ person: ReturnType<ReturnType<typeof makeOperatorResolver>>, at: number, client: string, counted?: boolean, openedAt?: number|null, downloadedAt?: number|null, company?: string, title?: string, jobId?: string }[]} actions
  * @param {{ from: string, to: string }} range  work days, inclusive
  */
 export function computeWorkTime(actions, { from, to }, opts = WORK_TIME_DEFAULTS) {
@@ -443,7 +536,16 @@ export function computeWorkTime(actions, { from, to }, opts = WORK_TIME_DEFAULTS
       continue;
     }
     if (!people.has(a.person.key)) people.set(a.person.key, { person: a.person, items: [] });
-    people.get(a.person.key).items.push({ at: a.at, client: a.client, counted: a.counted !== false });
+    people.get(a.person.key).items.push({
+      at: a.at,
+      client: a.client,
+      counted: a.counted !== false,
+      openedAt: toMs(a.openedAt),
+      downloadedAt: toMs(a.downloadedAt),
+      company: a.company,
+      title: a.title,
+      jobId: a.jobId,
+    });
   }
 
   for (const { person, items } of people.values()) {
@@ -480,7 +582,8 @@ export function computeWorkTime(actions, { from, to }, opts = WORK_TIME_DEFAULTS
       if (!person.known) row.flags.push({ kind: 'not-in-list' });
       const day = perDay[dayIndex.get(date)];
       for (const it of g.items) if (it.client) day.clients.add(it.client);
-      day.rows.push({ key: person.key, name: person.name, email: person.email, known: person.known, date, ...row });
+      const { timing, applyTimes } = summarizeTiming(g.items, { withList: from === to });
+      day.rows.push({ key: person.key, name: person.name, email: person.email, known: person.known, date, ...row, timing, applyTimes });
     }
   }
 
@@ -593,7 +696,9 @@ export function parseWorkTimeQuery(query = {}, now = new Date()) {
  *
  * The match is a set of anchored regexes on appliedDate, which the
  * { appliedDate: 1 } index in ensureDbIndexes.js serves as bounded index range
- * scans. Only four small fields come back; nothing about the job itself.
+ * scans. Only small fields come back: the four the work hours need, plus the
+ * company, title, job id and the four opsTiming stamps for application
+ * timing. Never the description or the rest of the job.
  *
  * @param {import('mongodb').Db} db
  */
@@ -610,6 +715,13 @@ export async function loadWorkTime(db, { from, to }, opts = WORK_TIME_DEFAULTS) 
             appliedDate: 1,
             userID: 1,
             currentStatus: 1,
+            companyName: 1,
+            jobTitle: 1,
+            jobID: 1,
+            'opsTiming.firstOpenedAt': 1,
+            'opsTiming.openedBy': 1,
+            'opsTiming.downloadedAt': 1,
+            'opsTiming.downloadedBy': 1,
             timeline: {
               $slice: [
                 {
@@ -642,6 +754,11 @@ export async function loadWorkTime(db, { from, to }, opts = WORK_TIME_DEFAULTS) 
       at,
       client: String(d.userID || '').toLowerCase(),
       counted: isCountedStatus(d.currentStatus),
+      openedAt: toMs(d.opsTiming?.firstOpenedAt),
+      downloadedAt: toMs(d.opsTiming?.downloadedAt),
+      company: String(d.companyName || ''),
+      title: String(d.jobTitle || ''),
+      jobId: String(d.jobID || ''),
     });
   }
   const report = computeWorkTime(actions, { from, to }, opts);

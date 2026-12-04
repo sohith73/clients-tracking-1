@@ -24,6 +24,8 @@ import {
   inDayWindow,
   parseDayWindow,
   createWorkTimeHandler,
+  classifyApplyTiming,
+  summarizeTiming,
 } from '../utils/operatorWorkTime.js';
 
 const MIN = 60 * 1000;
@@ -261,6 +263,106 @@ test('range summary: totals and per-day averages across days worked', () => {
   assert.equal(r.summary.find((s) => s.name === 'Ravi').daysWorked, 1);
 });
 
+// -- application timing --------------------------------------------------------
+
+/** An apply with opsTiming stamps, as minutes before the apply. */
+const timed = (name, at, { openedMinBefore = null, downloadedMinBefore = null, company = 'Acme', title = 'Analyst' } = {}) => ({
+  ...act(name, at),
+  openedAt: openedMinBefore == null ? null : new Date(at - openedMinBefore * MIN),
+  downloadedAt: downloadedMinBefore == null ? null : new Date(at - downloadedMinBefore * MIN),
+  company,
+  title,
+});
+
+test('timing: up to 60 min is measured, over is long, no stamps is no-start', () => {
+  const at = ist('2026-12-01', '10:00');
+  assert.deepEqual(classifyApplyTiming({ at, downloadedAt: at - 4 * MIN }), { tookMin: 4, status: 'measured' });
+  assert.deepEqual(classifyApplyTiming({ at, downloadedAt: at - 60 * MIN }), { tookMin: 60, status: 'measured' });
+  assert.equal(classifyApplyTiming({ at, openedAt: at - 61 * MIN }).status, 'long');
+  assert.deepEqual(classifyApplyTiming({ at }), { tookMin: null, status: 'no-start' });
+  assert.deepEqual(classifyApplyTiming({ at, openedAt: null, downloadedAt: null }), { tookMin: null, status: 'no-start' });
+});
+
+test('timing: a start after the apply counts as no start', () => {
+  const at = ist('2026-12-01', '10:00');
+  assert.equal(classifyApplyTiming({ at, openedAt: at + 5 * MIN }).status, 'no-start');
+  assert.equal(classifyApplyTiming({ at, downloadedAt: at + 2000 }).status, 'no-start');
+  // appliedDate has whole seconds, so a download inside the same second is fine.
+  assert.deepEqual(classifyApplyTiming({ at, downloadedAt: at + 400 }), { tookMin: 0, status: 'measured' });
+});
+
+test('timing: the resume download is preferred over the first card open', () => {
+  const at = ist('2026-12-01', '10:00');
+  assert.equal(classifyApplyTiming({ at, openedAt: at - 50 * MIN, downloadedAt: at - 3 * MIN }).tookMin, 3);
+  // Open alone is the fallback.
+  assert.equal(classifyApplyTiming({ at, openedAt: at - 7 * MIN }).tookMin, 7);
+  // A download after the apply is not used, even when the open was before.
+  assert.equal(classifyApplyTiming({ at, openedAt: at - 7 * MIN, downloadedAt: at + 5 * MIN }).status, 'no-start');
+});
+
+test('timing: day row summary and the per-apply list for a single day', () => {
+  const t0 = ist('2026-12-01', '10:00');
+  const acts = [
+    timed('Asha', t0, { downloadedMinBefore: 2 }),
+    timed('Asha', t0 + 3 * MIN, { openedMinBefore: 10, downloadedMinBefore: 4 }),
+    timed('Asha', t0 + 6 * MIN, { openedMinBefore: 6 }),
+    timed('Asha', t0 + 9 * MIN, { downloadedMinBefore: 8 }),
+    timed('Asha', t0 + 12 * MIN, { openedMinBefore: 90 }),
+    act('Asha', t0 + 15 * MIN),
+  ];
+  const r = computeWorkTime(acts, { from: '2026-12-01', to: '2026-12-01' });
+  const row = rowFor(r, '2026-12-01', 'Asha');
+  assert.deepEqual(row.timing, { measured: 4, long: 1, noStart: 1, medianMin: 5, p75Min: 6.5, fastest: 2, slowest: 8 });
+  assert.equal(row.applyTimes.length, 6);
+  assert.deepEqual(row.applyTimes.map((x) => x.status), ['measured', 'measured', 'measured', 'measured', 'long', 'no-start']);
+  assert.deepEqual(row.applyTimes[1], {
+    appliedAt: new Date(t0 + 3 * MIN).toISOString(),
+    openedAt: new Date(t0 + 3 * MIN - 10 * MIN).toISOString(),
+    downloadedAt: new Date(t0 + 3 * MIN - 4 * MIN).toISOString(),
+    tookMin: 4,
+    status: 'measured',
+    company: 'Acme',
+    title: 'Analyst',
+    client: 'c1@example.com',
+    jobId: '',
+  });
+  assert.deepEqual(row.applyTimes[5], { appliedAt: new Date(t0 + 15 * MIN).toISOString(), openedAt: null, downloadedAt: null, tookMin: null, status: 'no-start', company: '', title: '', client: 'c1@example.com', jobId: '' });
+});
+
+test('timing: no measured applies gives nulls, not zeros', () => {
+  const { timing } = summarizeTiming([{ at: ist('2026-12-01', '10:00') }], { withList: true });
+  assert.deepEqual(timing, { measured: 0, long: 0, noStart: 1, medianMin: null, p75Min: null, fastest: null, slowest: null });
+});
+
+test('timing: applyTimes is null for a multi-day range, timing is still there', () => {
+  const r = computeWorkTime([timed('Asha', ist('2026-12-01', '10:00'), { downloadedMinBefore: 3 })], { from: '2026-12-01', to: '2026-12-02' });
+  const row = rowFor(r, '2026-12-01', 'Asha');
+  assert.equal(row.applyTimes, null);
+  assert.equal(row.timing.measured, 1);
+  assert.equal(row.timing.medianMin, 3);
+});
+
+test('timing never changes work hours or applications', () => {
+  // The same fixture as "active hours leave out breaks", with and without stamps.
+  const times = [];
+  for (let m = 0; m <= 60; m += 3) times.push(ist('2026-12-01', '10:00') + m * MIN);
+  for (let m = 0; m <= 60; m += 3) times.push(ist('2026-12-01', '12:00') + m * MIN);
+  const range = { from: '2026-12-01', to: '2026-12-01' };
+  const plain = computeWorkTime(times.map((t) => act('Asha', t)), range);
+  const stamped = computeWorkTime(times.map((t, i) => timed('Asha', t, i % 3 === 0 ? { downloadedMinBefore: 2 } : i % 3 === 1 ? { openedMinBefore: 120 } : {})), range);
+  const strip = (row) => {
+    const { timing, applyTimes, ...rest } = row;
+    assert.ok(timing && applyTimes);
+    return rest;
+  };
+  assert.deepEqual(strip(rowFor(stamped, '2026-12-01', 'Asha')), strip(rowFor(plain, '2026-12-01', 'Asha')));
+  const row = rowFor(stamped, '2026-12-01', 'Asha');
+  assert.equal(row.activeHours, round2((2 * 62) / 60));
+  assert.equal(row.applications, 42);
+  assert.deepEqual(stamped.days[0].totals, plain.days[0].totals);
+  assert.deepEqual(stamped.summary, plain.summary);
+});
+
 // -- query ---------------------------------------------------------------------
 
 test('query: defaults to the current work day, which before 8 am IST is still yesterday', () => {
@@ -367,6 +469,26 @@ test('endpoint: start and end change which applies count', async () => {
   const bad = await fetch(`${base}/work-time?from=2026-12-01&start=8`);
   assert.equal(bad.status, 400);
   assert.match((await bad.json()).error, /HH:MM/);
+});
+
+test('endpoint: opsTiming comes through as per-apply timing on a single day only', async () => {
+  const t0 = ist('2026-12-01', '10:00');
+  await db().collection('jobdbs').insertMany([
+    job('Asha', t0, { companyName: 'Acme', jobTitle: 'Data Analyst', jobID: 'j1', opsTiming: { firstOpenedAt: new Date(t0 - 9 * MIN), openedBy: 'Asha', downloadedAt: new Date(t0 - 4 * MIN), downloadedBy: 'Asha' } }),
+    job('Asha', t0 + 5 * MIN, { companyName: 'Beta', jobTitle: 'Engineer', jobID: 'j2' }),
+  ]);
+  const one = await (await fetch(`${base}/work-time?from=2026-12-01&to=2026-12-01`)).json();
+  const row = one.days[0].rows[0];
+  assert.deepEqual([row.timing.measured, row.timing.noStart, row.timing.medianMin], [1, 1, 4]);
+  assert.equal(row.applyTimes[0].company, 'Acme');
+  assert.equal(row.applyTimes[0].title, 'Data Analyst');
+  assert.equal(row.applyTimes[0].jobId, 'j1');
+  assert.equal(row.applyTimes[0].downloadedAt, new Date(t0 - 4 * MIN).toISOString());
+  assert.equal(row.applyTimes[1].status, 'no-start');
+  const many = await (await fetch(`${base}/work-time?from=2026-11-30&to=2026-12-01`)).json();
+  const mrow = many.days.find((d) => d.date === '2026-12-01').rows[0];
+  assert.equal(mrow.applyTimes, null);
+  assert.equal(mrow.timing.measured, 1);
 });
 
 test('endpoint: 400 with a message for a bad range', async () => {
