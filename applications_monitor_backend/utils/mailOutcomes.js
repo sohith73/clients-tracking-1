@@ -41,7 +41,7 @@ export const REJECTION_CATEGORY = 'rejection';
 export const ATS_DOMAINS = [
   'greenhouse.io', 'greenhouse-mail.io', 'lever.co', 'ashbyhq.com', 'myworkday.com', 'myworkdayjobs.com',
   'workday.com', 'icims.com', 'smartrecruiters.com', 'jobvite.com', 'paradox.ai', 'successfactors.com',
-  'taleo.net', 'oraclecloud.com', 'bamboohr.com', 'workablemail.com', 'workable.com', 'breezy.hr',
+  'taleo.net', 'oraclecloud.com', 'cloud.oracle.com', 'bamboohr.com', 'workablemail.com', 'workable.com', 'breezy.hr',
   'recruitee.com', 'jazzhr.com', 'applytojob.com', 'rippling.com', 'dover.com', 'gem.com', 'linkedin.com',
   'indeed.com',
   // Assessment, video-interview and scheduling platforms.
@@ -56,14 +56,14 @@ export const FREE_MAIL_DOMAINS = ['gmail.com', 'outlook.com', 'hotmail.com', 'ya
 const COMPANY_SUFFIX_WORDS = new Set(['inc', 'llc', 'ltd', 'corp', 'corporation', 'co', 'company', 'technologies', 'the']);
 
 // Words a recruiting team puts in its display name ("Acme Talent Acquisition Team").
-const DISPLAY_NOISE_WORDS = new Set(['recruiting', 'recruitment', 'careers', 'talent', 'acquisition', 'team', 'hr', 'hiring', 'jobs', 'noreply', 'notifications', 'via']);
+const DISPLAY_NOISE_WORDS = new Set(['recruiting', 'recruitment', 'careers', 'talent', 'acquisition', 'team', 'hr', 'hiring', 'jobs', 'noreply', 'notifications', 'workdaysystem', 'donotreply', 'human', 'resources', 'via']);
 
 // A subdomain left of an ATS host that names the ATS's own infrastructure.
 const ATS_INFRA_LABELS = new Set([
   'ats', 'app', 'apply', 'mail', 'email', 'mailer', 'send', 'notify', 'notifications', 'noreply', 'no-reply',
-  'jobs', 'careers', 'hire', 'talent', 'recruiting', 'www', 'us', 'eu', 'uk', 'ca', 'au', 'in',
+  'jobs', 'careers', 'hire', 'talent', 'recruiting', 'www', 'us', 'eu', 'uk', 'ca', 'au', 'in', 'workflow',
 ]);
-const ATS_INFRA_LABEL_SRC = '^(?:wd\\d+|em\\d*|mg\\d*|e\\d+|s\\d+|us\\d+|eu\\d+|mail\\d+|bounce\\w*|\\d+)$';
+const ATS_INFRA_LABEL_SRC = '^(?:wd\\d+|em\\d*|mg\\d*|e\\d+|s\\d+|us\\d+|eu\\d+|ap\\d+|mail\\d+|bounce\\w*|\\d+)$';
 const ATS_INFRA_LABEL_RX = new RegExp(ATS_INFRA_LABEL_SRC);
 
 // Local parts on an ATS host that name no employer.

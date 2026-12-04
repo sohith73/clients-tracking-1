@@ -62,6 +62,8 @@ test('employer key: company, then domain, then display name, then ATS local part
   assert.equal(employerKey({ fromEmail: 'samuel.lim@axionray.com', from: 'Samuel Lim <samuel.lim@axionray.com>' }), 'axionray');
   assert.equal(employerKey({ fromEmail: 'recruiting@accenture.paradox.ai', from: 'Paradox <recruiting@accenture.paradox.ai>' }), 'accenture');
   assert.equal(employerKey({ fromEmail: 'no-reply@us.greenhouse-mail.io', from: 'Stripe Recruiting Team <no-reply@us.greenhouse-mail.io>' }), 'stripe');
+  assert.equal(employerKey({ fromEmail: 'eino.fa.sender@workflow.mail.us2.cloud.oracle.com', from: '"JPMorgan Chase & Co. Human Resources" <eino.fa.sender@workflow.mail.us2.cloud.oracle.com>' }), 'jpmorganchase');
+  assert.equal(employerKey({ fromEmail: 'thomsonreuters@myworkday.com', from: 'WorkdaySystem_DoNotReply <thomsonreuters@myworkday.com>' }), 'thomsonreuters');
   assert.equal(employerKey({ from: 'NVIDIA HR <nvidia@myworkday.com>' }), 'nvidia');
   assert.equal(employerKey({ fromEmail: 'walmart@myworkday.com', from: 'walmart@myworkday.com' }), 'walmart');
   assert.equal(employerKey({ fromEmail: 'jane.doe@gmail.com', from: 'Jane Doe <jane.doe@gmail.com>' }), 'janedoe');
