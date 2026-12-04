@@ -10,6 +10,9 @@ import mongoose from 'mongoose';
 import {
   parseClientMailsQuery,
   digestStatsPipeline,
+  outcomeStatsPipeline,
+  clientJobFactsPipelines,
+  outcomesByClient,
   inboxStateFor,
   buildRows,
   filterRows,
@@ -22,6 +25,7 @@ import {
   JEV_MONTHLY_BUDGET_USD,
   MAX_RANGE_DAYS,
 } from '../utils/clientMails.js';
+import { countOutcomes } from '../utils/mailOutcomes.js';
 
 const NOW = new Date('2026-12-03T10:00:00Z'); // 15:30 IST
 
@@ -83,9 +87,17 @@ const rowsFixture = () => buildRows({
     { ownerEmail: 'asha@example.com', lastSuccessAt: new Date('2026-12-02T09:00:00Z') },
   ],
   stats: [
-    { _id: 'asha@example.com', mails: 40, interviews: 2, assessments: 1, offers: 0, rejected: 5, autoRejected: 2, jev: 30, unchecked: 1, lastMailAt: new Date('2026-12-03') },
-    { _id: 'ben@example.com', mails: 10, interviews: 0, assessments: 0, offers: 0, rejected: 0, jev: 8, unchecked: 0 },
+    { _id: 'asha@example.com', mails: 40, autoRejected: 2, jev: 30, unchecked: 1, lastMailAt: new Date('2026-12-03') },
+    { _id: 'ben@example.com', mails: 10, jev: 8, unchecked: 0 },
   ],
+  outcomes: outcomesByClient(
+    [
+      { ownerEmail: 'asha@example.com', category: 'interview', mails: 9, outcomes: 2 },
+      { ownerEmail: 'asha@example.com', category: 'assessment', mails: 1, outcomes: 1 },
+      { ownerEmail: 'asha@example.com', category: 'rejection', mails: 12, outcomes: 6, lastAts: ['2026-09-01', ...Array(5).fill('2026-11-02')].map((d) => new Date(d)) },
+    ],
+    [{ email: 'asha@example.com', startAt: new Date('2026-10-01'), applied: 20 }]
+  ),
   jevUsdPerCall: 0.00005,
 });
 
@@ -97,12 +109,14 @@ test('buildRows: one row per client, zeros where nothing was read, est. cost fro
     [asha.plan, asha.status, asha.autoReject, asha.useful, asha.rejected, asha.jev, asha.inbox.state, asha.inbox.kind],
     ['executive', 'active', true, 3, 5, 30, 'connected', 'app_password']
   );
+  assert.deepEqual([asha.rawUseful, asha.rawInterviews, asha.rawRejected, asha.appliedJobs, asha.ignoredBeforeStart], [10, 9, 12, 20, 1]);
   assert.equal(asha.inbox.lastCheckedAt.toISOString(), '2026-12-03T09:00:00.000Z', 'newest poll wins');
   assert.ok(Math.abs(asha.estCostUsd - 0.0015) < 1e-12);
   const ben = rows.find((r) => r.email === 'ben@example.com');
   assert.deepEqual([ben.status, ben.inbox.state, ben.autoReject], ['paused', 'broken', false]);
   const dev = rows.find((r) => r.email === 'dev@example.com');
   assert.deepEqual([dev.mails, dev.useful, dev.inbox.state, dev.autoReject, dev.lastMailAt], [0, 0, 'none', false, null]);
+  assert.deepEqual([dev.rawUseful, dev.rawRejected, dev.appliedJobs], [0, 0, null]);
   assert.equal(rows.find((r) => r.email === 'cara@example.com').status, 'inactive');
 });
 
@@ -133,6 +147,31 @@ test('sort: by any column, both ways, ties broken by name so pages stay put', ()
   assert.equal(sortRows(rows, 'autoReject', 'desc')[0].email, 'asha@example.com');
   assert.equal(sortRows(rows, 'cost', 'asc').at(-1).email, 'asha@example.com');
   assert.equal(sortRows(rows, 'inbox', 'asc')[0].inbox.state, 'connected');
+});
+
+test('outcomesByClient: deduped counts, raw mail counts, rule 4, and rejections capped at applied jobs', () => {
+  const late = (n) => Array(n).fill(new Date('2026-11-15'));
+  const m = outcomesByClient(
+    [
+      { ownerEmail: 'Asha@Example.com', category: 'interview', mails: 10, outcomes: 1 },
+      { ownerEmail: 'asha@example.com', category: 'offer', mails: 2, outcomes: 1 },
+      { ownerEmail: 'asha@example.com', category: 'rejection', mails: 2178, outcomes: 1672, lastAts: [...late(1669), ...Array(3).fill(new Date('2026-08-01'))] },
+      { ownerEmail: 'ben@example.com', category: 'rejection', mails: 4, outcomes: 2, lastAts: [new Date('2026-01-01'), new Date('2026-02-01')] },
+      { ownerEmail: 'ben@example.com', category: 'job-alert', mails: 9, outcomes: 9 },
+    ],
+    [{ email: 'asha@example.com', startAt: new Date('2026-09-01'), applied: 1101 }]
+  );
+  assert.deepEqual(m.get('asha@example.com'), {
+    interviews: 1, assessments: 0, offers: 1, useful: 2, rejected: 1101,
+    rawInterviews: 10, rawAssessments: 0, rawOffers: 2, rawUseful: 12, rawRejected: 2178,
+    rejectedUncapped: 1669, ignoredBeforeStart: 3, appliedJobs: 1101,
+  });
+  const ben = m.get('ben@example.com');
+  assert.deepEqual(
+    [ben.rejected, ben.rejectedUncapped, ben.ignoredBeforeStart, ben.appliedJobs, ben.rawRejected],
+    [0, 2, 0, 0, 4],
+    'no job yet: rule 4 keeps the mail, but zero applied jobs caps the count'
+  );
 });
 
 // -- Jev cost and alerts -------------------------------------------------------------
@@ -189,17 +228,34 @@ after(async () => {
 });
 
 const ist = (day, hh = 12) => new Date(Date.parse(`${day}T${String(hh).padStart(2, '0')}:00:00+05:30`));
+let seq = 0;
 const digest = (o) => ({
+  messageId: `<m${(seq += 1)}@mail.example>`, threadId: '', from: '', fromEmail: '', subject: '',
   ownerEmail: 'asha@example.com', gmailEmail: 'asha@gmail.example', category: 'other', date: ist('2026-12-02'),
   aiTriageRan: false, aiTriageReason: '', aiTriageError: '', aiTriageSkipped: '', verifyRan: false, verifyGenuine: false, autoRejectStatus: '', ...o,
 });
 
+let jobSeq = 0;
+const job = (userID, day, currentStatus) => ({
+  // One second apart: ObjectIds made from the same second would collide.
+  _id: mongoose.Types.ObjectId.createFromTime(Math.floor(ist(day).getTime() / 1000) + (jobSeq += 1)),
+  userID, currentStatus, dateAdded: '1/10/2026, 12:00:00 pm',
+});
+
 beforeEach(async () => {
   clearClientMailsCache();
-  for (const c of ['maildigests', 'dashboardtrackings', 'clientreminderconfigs', 'mailapppasswords', 'gmailusers', 'gmailpollstates', 'aiusagedailies']) {
+  for (const c of ['maildigests', 'dashboardtrackings', 'clientreminderconfigs', 'mailapppasswords', 'gmailusers', 'gmailpollstates', 'aiusagedailies', 'jobdbs']) {
     await db.collection(c).deleteMany({});
   }
   await db.collection('maildigests').createIndex({ date: 1 });
+  await db.collection('jobdbs').createIndex({ userID: 1 });
+  await db.collection('jobdbs').createIndex({ userID: 1, currentStatus: 1 });
+  await db.collection('jobdbs').createIndex({ userID: 1, _id: -1 });
+  // Both clients started before the range and applied to a handful of jobs.
+  await db.collection('jobdbs').insertMany([
+    ...['applied', 'Applied', 'interviewing', 'rejected', 'saved'].map((currentStatus) => job('asha@example.com', '2026-10-01', currentStatus)),
+    job('ben@example.com', '2026-10-01', 'applied'),
+  ]);
   await db.collection('dashboardtrackings').insertMany([
     { email: 'asha@example.com', name: 'Asha Rao', planType: 'executive', status: 'active', isPaused: false, gmailCredentials: { email: 'x', password: 'never-read' } },
     { email: 'ben@example.com', name: 'Ben Ortiz', planType: 'prime', status: 'active' },
@@ -243,7 +299,12 @@ test('aggregation: useful, rejected, Jev and not-checked counts per client over 
   );
   assert.deepEqual([asha.autoReject, asha.inbox.state, asha.inbox.kind], [true, 'connected', 'app_password']);
   assert.deepEqual([ben.mails, ben.rejected, ben.inbox.state, ben.autoReject], [1, 1, 'connected', false]);
-  assert.deepEqual(r.totals, { clients: 2, mails: 12, useful: 3, rejected: 3, autoRejected: 1, jev: 2, unchecked: 1, autoRejectOn: 1 });
+  assert.deepEqual(
+    [asha.rawUseful, asha.rawRejected, asha.appliedJobs, ben.appliedJobs],
+    [3, 2, 4, 1],
+    'saved jobs are not applied'
+  );
+  assert.deepEqual(r.totals, { clients: 2, mails: 12, useful: 3, rawUseful: 3, rejected: 3, rawRejected: 3, autoRejected: 1, jev: 2, unchecked: 1, autoRejectOn: 1 });
 
   // Jev: only mail-triage rows on a jev model are priced; 2M tokens = $0.084.
   assert.equal(r.jev.range.calls, 2);
@@ -271,13 +332,93 @@ test('aggregation: filters and paging run on the server, totals cover every page
   assert.deepEqual(off.rows.map((x) => x.email), ['ben@example.com']);
 });
 
-test('aggregation: the date range is an index range scan on maildigests.date', async () => {
+test('aggregation: both digest reads are index range scans on maildigests.date; job facts use userID', async () => {
   const f = parseClientMailsQuery({}, NOW);
-  const ex = await db.collection('maildigests').aggregate(digestStatsPipeline(f)).explain('queryPlanner');
-  const plan = JSON.stringify(ex);
-  assert.match(plan, /"stage":"IXSCAN"/);
-  assert.match(plan, /"indexName":"date_1"/);
-  assert.doesNotMatch(plan, /COLLSCAN/);
+  for (const pipeline of [digestStatsPipeline(f), outcomeStatsPipeline(f)]) {
+    const plan = JSON.stringify(await db.collection('maildigests').aggregate(pipeline).explain('queryPlanner'));
+    assert.match(plan, /"stage":"IXSCAN"/);
+    assert.match(plan, /"indexName":"date_1"/);
+    assert.doesNotMatch(plan, /COLLSCAN/);
+  }
+  // Job documents are big; every job read must be answered from an index alone.
+  for (const [name, pipeline] of Object.entries(clientJobFactsPipelines(['asha@example.com'], f.end))) {
+    const ex = await db.command({ explain: { aggregate: 'jobdbs', pipeline, cursor: {} }, verbosity: 'executionStats' });
+    const plan = JSON.stringify(ex);
+    assert.match(plan, /"totalDocsExamined":0/, `${name} fetches no job document`);
+    assert.doesNotMatch(plan, /COLLSCAN/, name);
+  }
+});
+
+// -- dedupe, cap and start guard through the real pipeline ---------------------------------
+
+const cara = (o) => digest({ ownerEmail: 'cara@example.com', gmailEmail: 'cara@gmail.example', date: ist('2026-11-10'), ...o });
+const caraMails = () => [
+  // One Axion interview: 10 mails (invite, updates, reminder, replies) on 3 threads.
+  ...['Interview invite', 'Updated invitation', 'Reminder: starts in one hour', 'Re: Interview', 'Rescheduled', 'Re: Re: Interview', 'Invite', 'Updated', 'Confirmed', 'Re: Confirmed']
+    .map((subject, i) => cara({ category: 'interview', verifyRan: true, verifyGenuine: true, from: 'Samuel Lim <samuel.lim@axionray.com>', fromEmail: 'samuel.lim@axionray.com', subject, threadId: `ax${i % 3}`, date: ist(`2026-11-${10 + i}`) })),
+  // Accenture interview through its paradox subdomain, twice.
+  ...[1, 2].map((i) => cara({ category: 'interview', verifyRan: true, verifyGenuine: true, from: 'Accenture <recruiting@accenture.paradox.ai>', fromEmail: 'recruiting@accenture.paradox.ai', subject: `Interview ${i}` })),
+  // The same NVIDIA rejection three times, and a second NVIDIA job.
+  ...[1, 2, 3].map(() => cara({ category: 'rejection', verifyRan: true, verifyGenuine: true, verifyCompany: 'NVIDIA', verifyJobTitle: 'JR2019187 Principal Developer, AI Networking', from: 'NVIDIA HR <nvidia@myworkday.com>', fromEmail: 'nvidia@myworkday.com', subject: 'Thank you from NVIDIA' })),
+  cara({ category: 'rejection', verifyRan: true, verifyGenuine: true, verifyCompany: 'NVIDIA', verifyJobTitle: 'JR2015536 Senior Manager, JAX', from: 'NVIDIA HR <nvidia@myworkday.com>', fromEmail: 'nvidia@myworkday.com', subject: 'Thank you from NVIDIA' }),
+  // Three more employers rejected her: 5 distinct rejections against 4 applied jobs.
+  ...['walmart', 'intel', 'chewy'].map((t) => cara({ category: 'rejection', from: `${t}@myworkday.com`, fromEmail: `${t}@myworkday.com`, subject: `Your ${t} application` })),
+  // Mail from before she started with Flashfire (her first job is 2026-11-01):
+  // the rejection is her own old application, the offer still counts.
+  cara({ category: 'rejection', verifyCompany: 'Globex', verifyJobTitle: 'Analyst', date: ist('2026-10-20') }),
+  cara({ category: 'offer', verifyRan: true, verifyGenuine: true, verifyCompany: 'Initech', date: ist('2026-10-25') }),
+];
+
+test('pipeline to row: a past range leaves out jobs added after it', async () => {
+  await db.collection('dashboardtrackings').insertOne({ email: 'cara@example.com', name: 'Cara Lim', planType: 'executive', status: 'active' });
+  await db.collection('maildigests').insertMany(caraMails());
+  await db.collection('jobdbs').insertMany([job('cara@example.com', '2026-11-01', 'applied'), job('cara@example.com', '2026-11-02', 'rejected'), job('cara@example.com', '2026-12-01', 'applied')]);
+  const f = parseClientMailsQuery({ from: '2026-10-15', to: '2026-11-30', status: 'all', search: 'cara' }, NOW);
+  const [row] = (await loadClientMailsOverview(db, f, { now: NOW.getTime() })).rows;
+  assert.deepEqual([row.appliedJobs, row.rejected], [2, 2]);
+});
+
+test('pipeline to row: repeats collapse, the start guard and the applied cap hold, raw counts ride along', async () => {
+  await db.collection('dashboardtrackings').insertOne({ email: 'cara@example.com', name: 'Cara Lim', planType: 'executive', status: 'active' });
+  const mails = caraMails();
+  await db.collection('maildigests').insertMany(mails);
+  await db.collection('jobdbs').insertMany([
+    ...['applied', 'applied', 'interviewing', 'rejected'].map((st) => job('cara@example.com', '2026-11-01', st)),
+    job('cara@example.com', '2026-12-20', 'applied'), // after the range ends: not in the cap
+  ]);
+  const f = parseClientMailsQuery({ from: '2026-10-15', to: '2026-11-30', status: 'all', search: 'cara' }, NOW);
+  const r = await loadClientMailsOverview(db, f, { now: NOW.getTime() });
+  const [row] = r.rows;
+  assert.deepEqual(
+    {
+      interviews: row.interviews, offers: row.offers, useful: row.useful, rejected: row.rejected, rejectedUncapped: row.rejectedUncapped,
+      appliedJobs: row.appliedJobs, ignoredBeforeStart: row.ignoredBeforeStart, rawInterviews: row.rawInterviews, rawOffers: row.rawOffers,
+      rawUseful: row.rawUseful, rawRejected: row.rawRejected, mails: row.mails,
+    },
+    {
+      interviews: 2, offers: 1, useful: 3, rejected: 4, rejectedUncapped: 5,
+      appliedJobs: 4, ignoredBeforeStart: 1, rawInterviews: 12, rawOffers: 1,
+      rawUseful: 13, rawRejected: 8, mails: 21,
+    }
+  );
+  assert.deepEqual([r.totals.useful, r.totals.rawUseful, r.totals.rejected, r.totals.rawRejected], [3, 13, 4, 8]);
+
+  // The Mongo pipeline and the pure function agree on the same mails.
+  const pure = countOutcomes(mails, { startAt: ist('2026-11-01'), appliedJobs: 4 });
+  for (const k of ['interviews', 'assessments', 'offers', 'useful', 'rejected', 'rejectedUncapped', 'ignoredBeforeStart', 'rawUseful', 'rawRejected']) {
+    assert.equal(row[k], pure[k], k);
+  }
+});
+
+test('pipeline to row: a client with no job card keeps every mail, and zero applied jobs caps rejections at zero', async () => {
+  await db.collection('dashboardtrackings').insertOne({ email: 'cara@example.com', name: 'Cara Lim', planType: 'executive', status: 'active' });
+  await db.collection('maildigests').insertMany(caraMails());
+  const r = await loadClientMailsOverview(db, parseClientMailsQuery({ from: '2026-10-15', to: '2026-11-30', status: 'all', search: 'cara' }, NOW), { now: NOW.getTime() });
+  const [row] = r.rows;
+  assert.deepEqual(
+    [row.useful, row.rejected, row.rejectedUncapped, row.appliedJobs, row.ignoredBeforeStart, row.rawRejected, row.mails],
+    [3, 0, 6, 0, 0, 8, 21]
+  );
 });
 
 // -- the auto-reject relay -------------------------------------------------------------------

@@ -3,6 +3,10 @@
 // how many Jev read and what it cost, plus the switch that lets a rejection
 // mail move the matching job card to Rejected.
 //
+// Useful and Rejected count outcomes, not mails: one interview that sent ten
+// mails is one interview, and rejections never exceed the jobs applied to.
+// The mail count behind each number is the grey "from N mails" line.
+//
 // One call loads the whole view: GET /api/client-mails/overview (server side:
 // applications_monitor_backend/utils/clientMails.js). The switch is
 // POST /api/client-mails/:email/auto-reject, which goes through the dashboard
@@ -85,6 +89,12 @@ function fmtWhen(v) {
 }
 
 const fmtInt = (n) => (Number(n) || 0).toLocaleString('en-IN');
+
+/** "from 1,301 mails" when the outcome count hides repeat mails, else null. */
+function fromMails(raw, shown) {
+  const r = Number(raw) || 0;
+  return r > (Number(shown) || 0) ? `from ${fmtInt(r)} mail${r === 1 ? '' : 's'}` : null;
+}
 
 /** Small dollar amounts keep 4 decimals so a $0.0004 day does not read as $0.00. */
 function usd(n) {
@@ -298,6 +308,9 @@ function Row({ row, busy, onToggle }) {
     row.offers ? `${row.offers} offer${row.offers === 1 ? '' : 's'}` : '',
   ].filter(Boolean);
   const who = row.name || row.email;
+  const usefulFrom = fromMails(row.rawUseful, row.useful);
+  const rejectedFrom = fromMails(row.rawRejected, row.rejected);
+  const capped = row.appliedJobs != null && row.rejectedUncapped > row.rejected;
   return (
     <tr className="hover:bg-slate-50">
       <td className="px-3 py-2.5 align-top">
@@ -323,9 +336,16 @@ function Row({ row, busy, onToggle }) {
       <td className="px-3 py-2.5 text-right align-top">
         <p className={`text-sm font-semibold tabular-nums ${row.useful ? 'text-emerald-700' : 'text-slate-400'}`}>{fmtInt(row.useful)}</p>
         {usefulParts.map((part) => <p key={part} className="text-xs text-slate-500">{part}</p>)}
+        {usefulFrom ? <p className="text-xs tabular-nums text-slate-400">{usefulFrom}</p> : null}
       </td>
       <td className="px-3 py-2.5 text-right align-top">
         <p className={`text-sm font-semibold tabular-nums ${row.rejected ? 'text-rose-700' : 'text-slate-400'}`}>{fmtInt(row.rejected)}</p>
+        {rejectedFrom ? <p className="text-xs tabular-nums text-slate-400">{rejectedFrom}</p> : null}
+        {capped ? (
+          <p className="text-xs tabular-nums text-amber-700" title={`${fmtInt(row.rejectedUncapped)} different rejections, but only ${fmtInt(row.appliedJobs)} jobs applied to by the end of this range`}>
+            max {fmtInt(row.appliedJobs)} applied
+          </p>
+        ) : null}
         {row.autoRejected ? <p className="text-xs text-slate-500">{fmtInt(row.autoRejected)} card{row.autoRejected === 1 ? '' : 's'} moved</p> : null}
       </td>
       <td className="px-3 py-2.5 text-right align-top">
@@ -521,7 +541,8 @@ function ClientMailsView() {
     <div className="mx-auto max-w-[1400px] px-4 py-6">
       <h1 className="text-xl font-bold text-slate-900">Client Mails</h1>
       <p className="mt-1 text-sm text-slate-500">
-        What the hourly inbox check found for each client: useful mail (interview, assessment, offer), rejections, and what Jev read and cost. Times are IST.
+        What the hourly inbox check found for each client: useful mail (interview, assessment, offer), rejections, and what Jev read and cost.
+        Useful and Rejected count each outcome once, however many mails it took. Times are IST.
       </p>
 
       <div className="mt-4"><JevCard jev={data?.jev} rangeText={rangeText} error={error && !data ? error : ''} /></div>
@@ -531,8 +552,13 @@ function ClientMailsView() {
           <>
             <Stat label="Clients" value={fmtInt(t.clients)} sub={`${fmtInt(t.autoRejectOn)} with auto-reject on`} />
             <Stat label="All mails" value={fmtInt(t.mails)} />
-            <Stat label="Useful" value={fmtInt(t.useful)} tone="text-emerald-700" />
-            <Stat label="Rejected" value={fmtInt(t.rejected)} tone="text-rose-700" sub={`${fmtInt(t.autoRejected)} cards moved`} />
+            <Stat label="Useful" value={fmtInt(t.useful)} tone="text-emerald-700" sub={fromMails(t.rawUseful, t.useful)} />
+            <Stat label="Rejected" value={fmtInt(t.rejected)} tone="text-rose-700" sub={(
+              <>
+                {fromMails(t.rawRejected, t.rejected) ? <span className="block">{fromMails(t.rawRejected, t.rejected)}</span> : null}
+                <span className="block">{fmtInt(t.autoRejected)} cards moved</span>
+              </>
+            )} />
             <Stat label="Read by Jev" value={fmtInt(t.jev)} />
             <Stat label="Not checked" value={fmtInt(t.unchecked)} tone={t.unchecked ? 'text-amber-700' : 'text-slate-900'}
               sub={t.unchecked ? 'Jev failed for 12 hours' : 'Every mail was read'} />
@@ -620,7 +646,7 @@ function ClientMailsView() {
       ) : null}
 
       <div className="mt-4 overflow-x-auto rounded-xl border border-slate-200 bg-white shadow-sm" aria-busy={loading}>
-        <table className="w-full min-w-[1180px] table-fixed border-collapse text-left">
+        <table className="w-full min-w-[1212px] table-fixed border-collapse text-left">
           <caption className="sr-only">Client mails, {rangeText}</caption>
           <colgroup>
             <col />
@@ -628,7 +654,7 @@ function ClientMailsView() {
             <col className="w-[9.5rem]" />
             <col className="w-[6.5rem]" />
             <col className="w-[8.5rem]" />
-            <col className="w-[7.5rem]" />
+            <col className="w-[9.5rem]" />
             <col className="w-[7.5rem]" />
             <col className="w-[6.5rem]" />
             <col className="w-[7rem]" />

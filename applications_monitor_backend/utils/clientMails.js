@@ -9,7 +9,12 @@
 // Where the numbers come from:
 //   maildigests        one doc per mail the scan read (dashboard backend
 //                      src/services/mailPollWorker.js). Grouped per client in
-//                      Mongo, so no digest ever leaves the database.
+//                      Mongo, so no digest ever leaves the database. Interviews,
+//                      assessments, offers and rejections are deduped outcomes,
+//                      not mails (rules in utils/mailOutcomes.js); the raw mail
+//                      counts ride along as raw*.
+//   jobdbs             each client's first job (their Flashfire start) and how
+//                      many jobs reached applied, which caps the rejections.
 //   aiusagedailies     per IST day, source and model: Jev calls, tokens, and
 //                      failed calls (Utils/aiUsage.js there).
 //   dashboardtrackings name, plan, status, paused.
@@ -21,6 +26,8 @@
 // (~1.5k a day) and only their per-client group result is read.
 
 import { escapeRegex, istDayStart, istDayString } from './notificationsLog.js';
+import mongoose from 'mongoose';
+import { OUTCOME_MATCH, outcomeKeyStages, USEFUL_CATEGORIES } from './mailOutcomes.js';
 
 export const DEFAULT_PAGE_SIZE = 25;
 export const MAX_PAGE_SIZE = 100;
@@ -32,7 +39,7 @@ export const PLANS = ['ignite', 'professional', 'executive', 'prime'];
 export const STATUSES = ['active', 'paused', 'inactive', 'all'];
 export const INBOX_STATES = ['connected', 'broken', 'none'];
 export const SORT_FIELDS = ['name', 'plan', 'mails', 'useful', 'rejected', 'jev', 'unchecked', 'cost', 'lastMailAt', 'autoReject', 'inbox'];
-export const USEFUL_CATEGORIES = ['interview', 'assessment', 'offer'];
+export { USEFUL_CATEGORIES };
 
 // TypeSafe Jev price: "$42 / Btok, $0.042 / Mtok. You pay per input token.
 // Output tokens are free." (docs.typesafe.ai/models, checked 2026-12-03). The
@@ -137,16 +144,18 @@ const isJevRead = {
 };
 
 const count = (cond) => ({ $sum: { $cond: [cond, 1, 0] } });
-const usefulAs = (category) => ({ $and: [{ $eq: ['$category', category] }, { $eq: ['$verifyGenuine', true] }] });
 
 /**
- * One group per client over the date range. Served by maildigests' { date: 1 }
- * index (range scan); the fields read are all on the digest, so no lookups.
+ * Mail-level counts, one group per client over the date range. Served by
+ * maildigests' { date: 1 } index (range scan); the fields read are all on the
+ * digest, so no lookups. Interviews, offers and rejections are NOT counted
+ * here: one interview sends many mails, so those come deduped from
+ * outcomeStatsPipeline.
  *
- *   useful     interview / assessment / offer the verifier confirmed
- *   rejected   rejection mails, minus the ones the verifier threw out
- *   jev        mails Jev read (triage ran on Jev)
- *   unchecked  mails Jev could not read within the 12 h retry window
+ *   mails         every mail the scan read
+ *   autoRejected  rejection mails that moved a job card
+ *   jev           mails Jev read (triage ran on Jev)
+ *   unchecked     mails Jev could not read within the 12 h retry window
  */
 export function digestStatsPipeline({ start, end }) {
   return [
@@ -155,15 +164,6 @@ export function digestStatsPipeline({ start, end }) {
       $group: {
         _id: '$ownerEmail',
         mails: { $sum: 1 },
-        interviews: count(usefulAs('interview')),
-        assessments: count(usefulAs('assessment')),
-        offers: count(usefulAs('offer')),
-        rejected: count({
-          $and: [
-            { $eq: ['$category', 'rejection'] },
-            { $not: [{ $and: [{ $eq: ['$verifyRan', true] }, { $eq: ['$verifyGenuine', false] }] }] },
-          ],
-        }),
         autoRejected: count({ $eq: ['$autoRejectStatus', 'applied'] }),
         jev: count(isJevRead),
         unchecked: count({
@@ -177,6 +177,140 @@ export function digestStatsPipeline({ start, end }) {
       },
     },
   ];
+}
+
+/**
+ * Deduped outcomes per client and category (rules in utils/mailOutcomes.js).
+ * Runs in Mongo on the { date: 1 } index: every outcome mail gets its outcome
+ * key and mails with the same key collapse to one outcome. Returns one row per
+ * (client, category): how many mails, how many outcomes, and for rejections
+ * the newest mail date of each outcome, so rule 4 (rejection mail older than
+ * the client's first job does not count) is applied by outcomesByClient once
+ * the job facts are in. An outcome counts when any of its mails is on or after
+ * the start, which is exactly "its newest mail is". Needing no job facts lets
+ * this run in parallel with the jobdbs reads.
+ */
+export function outcomeStatsPipeline({ start, end }) {
+  return [
+    { $match: { date: { $gte: start, $lt: end }, ...OUTCOME_MATCH } },
+    {
+      $project: {
+        ownerEmail: 1, category: 1, clientNotifyCategory: 1, date: 1, from: 1, fromEmail: 1,
+        verifyCompany: 1, verifyJobTitle: 1, subject: 1, threadId: 1, messageId: 1,
+      },
+    },
+    ...outcomeKeyStages('k'),
+    { $match: { k: { $ne: '' } } },
+    { $addFields: { c: { $arrayElemAt: [{ $split: ['$k', '|'] }, 0] } } },
+    { $group: { _id: { o: '$ownerEmail', c: '$c', k: '$k' }, mails: { $sum: 1 }, lastAt: { $max: '$date' } } },
+    {
+      $group: {
+        _id: { o: '$_id.o', c: '$_id.c' },
+        mails: { $sum: '$mails' },
+        outcomes: { $sum: 1 },
+        lastAts: { $push: { $cond: [{ $eq: ['$_id.c', 'rejection'] }, '$lastAt', '$$REMOVE'] } },
+      },
+    },
+    { $project: { _id: 0, ownerEmail: '$_id.o', category: '$_id.c', mails: 1, outcomes: 1, lastAts: 1 } },
+  ];
+}
+
+// Job statuses that mean the application went out. Mirrors the applied count in
+// index.js (client-job-analysis, the operator report): applied, interviewing,
+// offer and rejected cards all were applications.
+export const APPLIED_OR_LATER_RX = /appl|reject|interview|offer/i;
+
+/**
+ * Per client: Flashfire start and how many jobs reached applied or later by
+ * `end`. The start is the first job card's ObjectId time: createdAt and
+ * dateAdded are locale strings in mixed day/month order, so they cannot be
+ * trusted. jobdbs documents are large (full job descriptions), so every read
+ * here is answered from an index alone:
+ *
+ *   status counts      { userID: 1, currentStatus: 1 }
+ *   first job          { userID: 1, _id: -1 }
+ *   added after `end`  { userID: 1, _id: -1 }, only when the range ends in the past
+ *
+ * userID is the client's email in lowercase (no mixed-case userID in jobdbs,
+ * checked Dec 2026).
+ */
+export function clientJobFactsPipelines(ids, end) {
+  const endId = mongoose.Types.ObjectId.createFromTime(Math.floor(end.getTime() / 1000));
+  const countByStatus = { $group: { _id: { u: '$userID', s: '$currentStatus' }, n: { $sum: 1 } } };
+  return {
+    byStatus: [{ $match: { userID: { $in: ids } } }, { $project: { _id: 0, userID: 1, currentStatus: 1 } }, countByStatus],
+    firstJob: [{ $match: { userID: { $in: ids } } }, { $project: { _id: 1, userID: 1 } }, { $group: { _id: '$userID', first: { $min: '$_id' } } }],
+    addedAfter: [{ $match: { userID: { $in: ids }, _id: { $gte: endId } } }, { $project: { _id: 0, userID: 1, currentStatus: 1 } }, countByStatus],
+  };
+}
+
+export async function clientJobFacts(db, emails, end, now = Date.now()) {
+  const ids = [...new Set(emails.map(lc).filter(Boolean))];
+  if (!ids.length) return [];
+  const jobs = db.collection('jobdbs');
+  const { byStatus, firstJob, addedAfter } = clientJobFactsPipelines(ids, end);
+  const [statusRows, firstRows, afterRows] = await Promise.all([
+    jobs.aggregate(byStatus).toArray(),
+    jobs.aggregate(firstJob).toArray(),
+    end.getTime() <= now ? jobs.aggregate(addedAfter).toArray() : [],
+  ]);
+  const applied = new Map();
+  const add = (rows, sign) => {
+    for (const r of rows) {
+      if (APPLIED_OR_LATER_RX.test(String(r._id.s || ''))) applied.set(r._id.u, (applied.get(r._id.u) || 0) + sign * r.n);
+    }
+  };
+  add(statusRows, 1);
+  add(afterRows, -1);
+  return firstRows.map((r) => ({ email: r._id, startAt: r.first.getTimestamp(), applied: Math.max(0, applied.get(r._id) || 0) }));
+}
+
+const OUTCOME_FIELD = { interview: 'interviews', assessment: 'assessments', offer: 'offers', rejection: 'rejected' };
+const RAW_FIELD = { interview: 'rawInterviews', assessment: 'rawAssessments', offer: 'rawOffers', rejection: 'rawRejected' };
+
+/**
+ * Pipeline rows (outcomeStatsPipeline) and job facts -> one outcome summary per
+ * client email: deduped counts, the raw mail counts behind them, rule 4, and
+ * the rejection cap. Same shape and result as countOutcomes in mailOutcomes.js.
+ */
+export function outcomesByClient(rows = [], jobFacts = []) {
+  const facts = new Map(jobFacts.map((j) => [lc(j.email), j]));
+  const out = new Map();
+  const get = (email) => {
+    if (!out.has(email)) {
+      out.set(email, {
+        interviews: 0, assessments: 0, offers: 0, useful: 0, rejected: 0,
+        rawInterviews: 0, rawAssessments: 0, rawOffers: 0, rawUseful: 0, rawRejected: 0,
+        rejectedUncapped: 0, ignoredBeforeStart: 0, appliedJobs: null,
+      });
+    }
+    return out.get(email);
+  };
+  for (const r of rows) {
+    const field = OUTCOME_FIELD[r.category];
+    if (!field) continue;
+    const email = lc(r.ownerEmail);
+    const o = get(email);
+    o[RAW_FIELD[r.category]] += r.mails || 0;
+    if (field !== 'rejected') {
+      o[field] += r.outcomes || 0;
+      continue;
+    }
+    // Rule 4: no job yet keeps every rejection.
+    const startAt = facts.get(email)?.startAt ? new Date(facts.get(email).startAt).getTime() : null;
+    const lastAts = Array.isArray(r.lastAts) ? r.lastAts : [];
+    const counted = startAt == null ? r.outcomes || 0 : lastAts.filter((d) => new Date(d).getTime() >= startAt).length;
+    o.rejectedUncapped += counted;
+    o.ignoredBeforeStart += (r.outcomes || 0) - counted;
+  }
+  for (const [email, o] of out) {
+    const f = facts.get(email);
+    o.appliedJobs = f ? f.applied || 0 : 0;
+    o.rejected = Math.min(o.rejectedUncapped, o.appliedJobs);
+    o.useful = o.interviews + o.assessments + o.offers;
+    o.rawUseful = o.rawInterviews + o.rawAssessments + o.rawOffers;
+  }
+  return out;
 }
 
 /**
@@ -197,8 +331,18 @@ function clientStatus(c) {
   return c.isPaused === true ? 'paused' : 'active';
 }
 
-/** One row per tracked client, with zeros where no mail was read. */
-export function buildRows({ clients = [], configs = [], appPasswords = [], oauth = [], pollStates = [], stats = [], jevUsdPerCall = 0 }) {
+const NO_OUTCOMES = Object.freeze({
+  interviews: 0, assessments: 0, offers: 0, useful: 0, rejected: 0,
+  rawInterviews: 0, rawAssessments: 0, rawOffers: 0, rawUseful: 0, rawRejected: 0,
+  rejectedUncapped: 0, ignoredBeforeStart: 0, appliedJobs: null,
+});
+
+/**
+ * One row per tracked client, with zeros where no mail was read. `outcomes` is
+ * the Map from outcomesByClient: useful and rejected are deduped outcomes, the
+ * raw* fields are the mail counts behind them.
+ */
+export function buildRows({ clients = [], configs = [], appPasswords = [], oauth = [], pollStates = [], stats = [], outcomes = new Map(), jevUsdPerCall = 0 }) {
   const byEmail = (docs, field) => {
     const m = new Map();
     for (const d of docs) {
@@ -222,12 +366,10 @@ export function buildRows({ clients = [], configs = [], appPasswords = [], oauth
   return clients.map((c) => {
     const email = lc(c.email);
     const s = st.get(email) || {};
+    const o = outcomes.get(email) || NO_OUTCOMES;
     const p = poll.get(email) || null;
     const inbox = inboxStateFor({ appPassword: app.get(email), oauth: oa.get(email), pollState: p });
     const jev = s.jev || 0;
-    const interviews = s.interviews || 0;
-    const assessments = s.assessments || 0;
-    const offers = s.offers || 0;
     return {
       email,
       name: c.name || '',
@@ -237,11 +379,20 @@ export function buildRows({ clients = [], configs = [], appPasswords = [], oauth
       inbox: { ...inbox, lastCheckedAt: p?.lastSuccessAt || null },
       autoReject: cfg.get(email)?.mailAutoRejectEnabled === true,
       mails: s.mails || 0,
-      useful: interviews + assessments + offers,
-      interviews,
-      assessments,
-      offers,
-      rejected: s.rejected || 0,
+      useful: o.useful,
+      interviews: o.interviews,
+      assessments: o.assessments,
+      offers: o.offers,
+      rejected: o.rejected,
+      rawUseful: o.rawUseful,
+      rawInterviews: o.rawInterviews,
+      rawAssessments: o.rawAssessments,
+      rawOffers: o.rawOffers,
+      rawRejected: o.rawRejected,
+      // Rejections before the applied-jobs cap, and the cap itself (null = no mail).
+      rejectedUncapped: o.rejectedUncapped,
+      appliedJobs: o.appliedJobs,
+      ignoredBeforeStart: o.ignoredBeforeStart,
       autoRejected: s.autoRejected || 0,
       jev,
       unchecked: s.unchecked || 0,
@@ -292,11 +443,13 @@ export function sortRows(rows, sort = 'mails', dir = 'desc') {
 }
 
 export function totalsFor(rows) {
-  const t = { clients: rows.length, mails: 0, useful: 0, rejected: 0, autoRejected: 0, jev: 0, unchecked: 0, autoRejectOn: 0 };
+  const t = { clients: rows.length, mails: 0, useful: 0, rawUseful: 0, rejected: 0, rawRejected: 0, autoRejected: 0, jev: 0, unchecked: 0, autoRejectOn: 0 };
   for (const r of rows) {
     t.mails += r.mails;
     t.useful += r.useful;
+    t.rawUseful += r.rawUseful;
     t.rejected += r.rejected;
+    t.rawRejected += r.rawRejected;
     t.autoRejected += r.autoRejected;
     t.jev += r.jev;
     t.unchecked += r.unchecked;
@@ -405,9 +558,10 @@ export function usageWindow({ from, to, today }) {
   return { lo, hi };
 }
 
-// Digest groups are the only costly read (~0.5 s for 30 days on 44k digests,
-// measured Dec 2026). Paging, sorting and most filters reuse the same group,
-// so it is cached briefly per date range.
+// The digest and job reads are the costly part: about 1.5 s for 30 days and 3 s
+// for a year cold, against production in Dec 2026 (the outcome dedupe is most
+// of it). Paging, sorting and most filters reuse the same result, so it is
+// cached briefly per date range.
 const STATS_TTL_MS = 60_000;
 const STATS_MAX_KEYS = 20;
 const statsCache = new Map();
@@ -416,14 +570,26 @@ export function clearClientMailsCache() {
   statsCache.clear();
 }
 
+/**
+ * Mail counts and deduped outcomes for the range. The two digest reads start
+ * together; the job facts follow the mail counts (which clients had mail) and
+ * overlap the outcome dedupe, the slowest read.
+ */
 async function digestStats(db, f, now) {
   const key = `${f.from}|${f.to}`;
   const hit = statsCache.get(key);
-  if (hit && hit.exp > now) return hit.rows;
-  const rows = await db.collection('maildigests').aggregate(digestStatsPipeline(f), { allowDiskUse: false }).toArray();
+  if (hit && hit.exp > now) return hit.value;
+  const digests = db.collection('maildigests');
+  const outcomeRowsP = digests.aggregate(outcomeStatsPipeline(f), { allowDiskUse: false }).toArray();
+  const jobFactsP = digests
+    .aggregate(digestStatsPipeline(f), { allowDiskUse: false })
+    .toArray()
+    .then(async (stats) => ({ stats, jobFacts: await clientJobFacts(db, stats.map((s) => s._id).filter(Boolean), f.end, now) }));
+  const [outcomeRows, { stats, jobFacts }] = await Promise.all([outcomeRowsP, jobFactsP]);
+  const value = { stats, outcomes: outcomesByClient(outcomeRows, jobFacts) };
   if (statsCache.size >= STATS_MAX_KEYS) statsCache.delete(statsCache.keys().next().value);
-  statsCache.set(key, { rows, exp: now + STATS_TTL_MS });
-  return rows;
+  statsCache.set(key, { value, exp: now + STATS_TTL_MS });
+  return value;
 }
 
 /**
@@ -432,7 +598,7 @@ async function digestStats(db, f, now) {
  */
 export async function loadClientMailsOverview(db, f, { now = Date.now() } = {}) {
   const win = usageWindow(f);
-  const [clients, configs, appPasswords, oauth, pollStates, stats, usageDocs] = await Promise.all([
+  const [clients, configs, appPasswords, oauth, pollStates, { stats, outcomes }, usageDocs] = await Promise.all([
     db.collection('dashboardtrackings')
       .find({}, { projection: { _id: 0, email: 1, name: 1, planType: 1, status: 1, isPaused: 1, clientNumber: 1 } }).toArray(),
     db.collection('clientreminderconfigs')
@@ -450,7 +616,7 @@ export async function loadClientMailsOverview(db, f, { now = Date.now() } = {}) 
 
   const jev = summarizeJevUsage(usageDocs, f);
   const jevUsdPerCall = jev.range.calls ? jev.range.costUsd / jev.range.calls : 0;
-  const all = buildRows({ clients, configs, appPasswords, oauth, pollStates, stats, jevUsdPerCall });
+  const all = buildRows({ clients, configs, appPasswords, oauth, pollStates, stats, outcomes, jevUsdPerCall });
   const filtered = sortRows(filterRows(all, f), f.sort, f.dir);
   const total = filtered.length;
   const totalPages = Math.max(1, Math.ceil(total / f.pageSize));

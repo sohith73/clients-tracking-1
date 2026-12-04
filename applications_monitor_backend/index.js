@@ -4385,10 +4385,12 @@ app.post('/api/analytics/client-job-analysis', async (req, res) => {
         .select('email name clientNumber planType planPrice status jobStatus operationsName dashboardTeamLeadName isPaused onboardingPhase addons pausedAt clientCountry amountPaid upgradePayments jobrightCreated')
         .lean(),
       // 6) AI-REMOVED per client, lifetime + today. Jobs the AI actually moved to
-      //    the Removed column, never jobs it merely FLAGGED — a flag leaves the
-      //    job exactly where it was, and only an operator may remove it. Two
-      //    sources stamp removedBy:'AI': second-stage screening (closed/expired
-      //    postings) and the client exclusion list (blocked company/location).
+      //    the Removed column, never jobs it merely FLAGGED: a flag leaves the
+      //    job exactly where it was, and only an operator may remove it.
+      //    Second-stage screening flags closed or expired postings and location
+      //    mismatches for review (secondJudge.status 'failed'); those count here
+      //    only if a card already carries removedBy:'AI'. The client exclusion
+      //    list (blocked company/location) is the other source of removedBy:'AI'.
       //    Same match as pipeline (3b), minus its date filter.
       JobModel.aggregate([
         {
