@@ -21,7 +21,11 @@ import {
   parseWorkTimeQuery,
   isCountedStatus,
   workDayOf,
+  inDayWindow,
+  parseDayWindow,
   createWorkTimeHandler,
+  classifyApplyTiming,
+  summarizeTiming,
 } from '../utils/operatorWorkTime.js';
 
 const MIN = 60 * 1000;
@@ -145,16 +149,56 @@ test('a shift past midnight is one row on the day it started', () => {
   assert.equal(r.days[1].rows.length, 0, 'nothing leaks into the next day');
 });
 
-test('a shift that starts at 00:10 belongs to the evening before; one at 05:30 to the new day', () => {
+test('default day is 8 am to 3 am: 00:10 belongs to the evening before, 08:30 to the new day', () => {
   assert.equal(workDayOf(ist('2026-12-02', '00:10')), '2026-12-01');
-  assert.equal(workDayOf(ist('2026-12-02', '04:59')), '2026-12-01');
-  assert.equal(workDayOf(ist('2026-12-02', '05:30')), '2026-12-02');
+  assert.equal(workDayOf(ist('2026-12-02', '07:59')), '2026-12-01');
+  assert.equal(workDayOf(ist('2026-12-02', '08:00')), '2026-12-02');
   const r = computeWorkTime(
-    [act('Asha', ist('2026-12-02', '00:10')), act('Asha', ist('2026-12-02', '00:14')), act('ravi', ist('2026-12-02', '05:30'))],
+    [act('Asha', ist('2026-12-02', '00:10')), act('Asha', ist('2026-12-02', '00:14')), act('ravi', ist('2026-12-02', '08:30'))],
     { from: '2026-12-01', to: '2026-12-02' },
   );
   assert.equal(rowFor(r, '2026-12-01', 'Asha').applications, 2);
   assert.equal(rowFor(r, '2026-12-02', 'Ravi').applications, 1);
+});
+
+test('applies between 3 am and 8 am fall outside the default window and are not counted', () => {
+  assert.equal(inDayWindow(ist('2026-12-02', '02:59')), true);
+  assert.equal(inDayWindow(ist('2026-12-02', '03:00')), false);
+  assert.equal(inDayWindow(ist('2026-12-02', '07:59')), false);
+  assert.equal(inDayWindow(ist('2026-12-02', '08:00')), true);
+  const r = computeWorkTime(
+    [
+      act('Asha', ist('2026-12-02', '02:50')),
+      act('Asha', ist('2026-12-02', '03:05')), // outside
+      act('Asha', ist('2026-12-02', '05:00')), // outside
+      act('user', ist('2026-12-02', '06:00')), // outside, Others too
+      act('Asha', ist('2026-12-02', '09:00')),
+    ],
+    { from: '2026-12-01', to: '2026-12-02' },
+  );
+  assert.equal(rowFor(r, '2026-12-01', 'Asha').applications, 1);
+  assert.equal(rowFor(r, '2026-12-02', 'Asha').applications, 1);
+  assert.equal(r.days[0].others.applications + r.days[1].others.applications, 0);
+  assert.deepEqual(r.method.dayWindow, { start: '08:00', end: '03:00', hours: 19, overnight: true });
+});
+
+test('a custom window: 5 am to 5 am is a full day, and a daytime window drops the evening', () => {
+  assert.deepEqual(parseDayWindow('05:00', '05:00'), { dayStartMin: 300, dayWindowMin: 1440 });
+  assert.deepEqual(parseDayWindow('09:30', '18:00'), { dayStartMin: 570, dayWindowMin: 510 });
+  for (const bad of [['8:00', '03:00'], ['08:00', '24:00'], ['08:60', '03:00'], ['x', 'y']]) {
+    assert.equal(parseDayWindow(...bad), null, bad.join('-'));
+  }
+  const fullDay = { ...WORK_TIME_DEFAULTS, ...parseDayWindow('05:00', '05:00') };
+  assert.equal(workDayOf(ist('2026-12-02', '04:59'), fullDay), '2026-12-01');
+  assert.equal(inDayWindow(ist('2026-12-02', '04:59'), fullDay), true);
+  const office = { ...WORK_TIME_DEFAULTS, ...parseDayWindow('09:30', '18:00') };
+  const r = computeWorkTime(
+    [act('Asha', ist('2026-12-01', '10:00')), act('Asha', ist('2026-12-01', '19:00'))],
+    { from: '2026-12-01', to: '2026-12-01' },
+    office,
+  );
+  assert.equal(rowFor(r, '2026-12-01', 'Asha').applications, 1);
+  assert.equal(r.method.dayWindow.overnight, false);
 });
 
 test('a shift that started the day before the range is left out, not cut in half', () => {
@@ -219,17 +263,125 @@ test('range summary: totals and per-day averages across days worked', () => {
   assert.equal(r.summary.find((s) => s.name === 'Ravi').daysWorked, 1);
 });
 
+// -- application timing --------------------------------------------------------
+
+/** An apply with opsTiming stamps, as minutes before the apply. */
+const timed = (name, at, { openedMinBefore = null, downloadedMinBefore = null, company = 'Acme', title = 'Analyst' } = {}) => ({
+  ...act(name, at),
+  openedAt: openedMinBefore == null ? null : new Date(at - openedMinBefore * MIN),
+  downloadedAt: downloadedMinBefore == null ? null : new Date(at - downloadedMinBefore * MIN),
+  company,
+  title,
+});
+
+test('timing: up to 60 min is measured, over is long, no stamps is no-start', () => {
+  const at = ist('2026-12-01', '10:00');
+  assert.deepEqual(classifyApplyTiming({ at, downloadedAt: at - 4 * MIN }), { tookMin: 4, status: 'measured' });
+  assert.deepEqual(classifyApplyTiming({ at, downloadedAt: at - 60 * MIN }), { tookMin: 60, status: 'measured' });
+  assert.equal(classifyApplyTiming({ at, openedAt: at - 61 * MIN }).status, 'long');
+  assert.deepEqual(classifyApplyTiming({ at }), { tookMin: null, status: 'no-start' });
+  assert.deepEqual(classifyApplyTiming({ at, openedAt: null, downloadedAt: null }), { tookMin: null, status: 'no-start' });
+});
+
+test('timing: a start after the apply counts as no start', () => {
+  const at = ist('2026-12-01', '10:00');
+  assert.equal(classifyApplyTiming({ at, openedAt: at + 5 * MIN }).status, 'no-start');
+  assert.equal(classifyApplyTiming({ at, downloadedAt: at + 2000 }).status, 'no-start');
+  // appliedDate has whole seconds, so a download inside the same second is fine.
+  assert.deepEqual(classifyApplyTiming({ at, downloadedAt: at + 400 }), { tookMin: 0, status: 'measured' });
+});
+
+test('timing: the resume download is preferred over the first card open', () => {
+  const at = ist('2026-12-01', '10:00');
+  assert.equal(classifyApplyTiming({ at, openedAt: at - 50 * MIN, downloadedAt: at - 3 * MIN }).tookMin, 3);
+  // Open alone is the fallback.
+  assert.equal(classifyApplyTiming({ at, openedAt: at - 7 * MIN }).tookMin, 7);
+  // A download after the apply is not used, even when the open was before.
+  assert.equal(classifyApplyTiming({ at, openedAt: at - 7 * MIN, downloadedAt: at + 5 * MIN }).status, 'no-start');
+});
+
+test('timing: day row summary and the per-apply list for a single day', () => {
+  const t0 = ist('2026-12-01', '10:00');
+  const acts = [
+    timed('Asha', t0, { downloadedMinBefore: 2 }),
+    timed('Asha', t0 + 3 * MIN, { openedMinBefore: 10, downloadedMinBefore: 4 }),
+    timed('Asha', t0 + 6 * MIN, { openedMinBefore: 6 }),
+    timed('Asha', t0 + 9 * MIN, { downloadedMinBefore: 8 }),
+    timed('Asha', t0 + 12 * MIN, { openedMinBefore: 90 }),
+    act('Asha', t0 + 15 * MIN),
+  ];
+  const r = computeWorkTime(acts, { from: '2026-12-01', to: '2026-12-01' });
+  const row = rowFor(r, '2026-12-01', 'Asha');
+  assert.deepEqual(row.timing, { measured: 4, long: 1, noStart: 1, medianMin: 5, p75Min: 6.5, fastest: 2, slowest: 8 });
+  assert.equal(row.applyTimes.length, 6);
+  assert.deepEqual(row.applyTimes.map((x) => x.status), ['measured', 'measured', 'measured', 'measured', 'long', 'no-start']);
+  assert.deepEqual(row.applyTimes[1], {
+    appliedAt: new Date(t0 + 3 * MIN).toISOString(),
+    openedAt: new Date(t0 + 3 * MIN - 10 * MIN).toISOString(),
+    downloadedAt: new Date(t0 + 3 * MIN - 4 * MIN).toISOString(),
+    tookMin: 4,
+    status: 'measured',
+    company: 'Acme',
+    title: 'Analyst',
+    client: 'c1@example.com',
+    jobId: '',
+  });
+  assert.deepEqual(row.applyTimes[5], { appliedAt: new Date(t0 + 15 * MIN).toISOString(), openedAt: null, downloadedAt: null, tookMin: null, status: 'no-start', company: '', title: '', client: 'c1@example.com', jobId: '' });
+});
+
+test('timing: no measured applies gives nulls, not zeros', () => {
+  const { timing } = summarizeTiming([{ at: ist('2026-12-01', '10:00') }], { withList: true });
+  assert.deepEqual(timing, { measured: 0, long: 0, noStart: 1, medianMin: null, p75Min: null, fastest: null, slowest: null });
+});
+
+test('timing: applyTimes is null for a multi-day range, timing is still there', () => {
+  const r = computeWorkTime([timed('Asha', ist('2026-12-01', '10:00'), { downloadedMinBefore: 3 })], { from: '2026-12-01', to: '2026-12-02' });
+  const row = rowFor(r, '2026-12-01', 'Asha');
+  assert.equal(row.applyTimes, null);
+  assert.equal(row.timing.measured, 1);
+  assert.equal(row.timing.medianMin, 3);
+});
+
+test('timing never changes work hours or applications', () => {
+  // The same fixture as "active hours leave out breaks", with and without stamps.
+  const times = [];
+  for (let m = 0; m <= 60; m += 3) times.push(ist('2026-12-01', '10:00') + m * MIN);
+  for (let m = 0; m <= 60; m += 3) times.push(ist('2026-12-01', '12:00') + m * MIN);
+  const range = { from: '2026-12-01', to: '2026-12-01' };
+  const plain = computeWorkTime(times.map((t) => act('Asha', t)), range);
+  const stamped = computeWorkTime(times.map((t, i) => timed('Asha', t, i % 3 === 0 ? { downloadedMinBefore: 2 } : i % 3 === 1 ? { openedMinBefore: 120 } : {})), range);
+  const strip = (row) => {
+    const { timing, applyTimes, ...rest } = row;
+    assert.ok(timing && applyTimes);
+    return rest;
+  };
+  assert.deepEqual(strip(rowFor(stamped, '2026-12-01', 'Asha')), strip(rowFor(plain, '2026-12-01', 'Asha')));
+  const row = rowFor(stamped, '2026-12-01', 'Asha');
+  assert.equal(row.activeHours, round2((2 * 62) / 60));
+  assert.equal(row.applications, 42);
+  assert.deepEqual(stamped.days[0].totals, plain.days[0].totals);
+  assert.deepEqual(stamped.summary, plain.summary);
+});
+
 // -- query ---------------------------------------------------------------------
 
-test('query: defaults to the current work day, which at 2 am IST is still yesterday', () => {
-  assert.deepEqual(parseWorkTimeQuery({}, new Date(ist('2026-12-03', '15:00'))), { from: '2026-12-03', to: '2026-12-03' });
-  assert.deepEqual(parseWorkTimeQuery({}, new Date(ist('2026-12-03', '02:00'))), { from: '2026-12-02', to: '2026-12-02' });
-  assert.deepEqual(parseWorkTimeQuery({ from: '2026-11-26', to: '2026-12-02' }, new Date(ist('2026-12-03', '15:00'))), { from: '2026-11-26', to: '2026-12-02' });
+test('query: defaults to the current work day, which before 8 am IST is still yesterday', () => {
+  const range = (q, at) => {
+    const { from, to } = parseWorkTimeQuery(q, new Date(at));
+    return { from, to };
+  };
+  assert.deepEqual(range({}, ist('2026-12-03', '15:00')), { from: '2026-12-03', to: '2026-12-03' });
+  assert.deepEqual(range({}, ist('2026-12-03', '02:00')), { from: '2026-12-02', to: '2026-12-02' });
+  assert.deepEqual(range({}, ist('2026-12-03', '07:30')), { from: '2026-12-02', to: '2026-12-02' });
+  assert.deepEqual(range({ start: '05:00', end: '05:00' }, ist('2026-12-03', '07:30')), { from: '2026-12-03', to: '2026-12-03' });
+  assert.deepEqual(range({ from: '2026-11-26', to: '2026-12-02' }, ist('2026-12-03', '15:00')), { from: '2026-11-26', to: '2026-12-02' });
+  const { opts } = parseWorkTimeQuery({}, new Date(ist('2026-12-03', '15:00')));
+  assert.deepEqual([opts.dayStartMin, opts.dayWindowMin], [480, 1140]);
 });
 
 test('query: bad input gets a sentence back', () => {
   const now = new Date(ist('2026-12-03', '15:00'));
-  for (const q of [{ from: '2026-02-31' }, { from: 'today' }, { from: '2026-12-02', to: '2026-12-01' }, { from: '2026-12-04' }, { from: '2026-10-01', to: '2026-12-01' }]) {
+  for (const q of [{ start: '8am' }, { end: '25:00' }, { from: '2026-02-31' }, { from: 'today' }, { from: '2026-12-02', to: '2026-12-01' }, { from: '2026-12-04' }, { from: '2026-10-01', to: '2026-12-01' }]) {
     assert.ok(parseWorkTimeQuery(q, now).error, JSON.stringify(q));
   }
   assert.match(parseWorkTimeQuery({ from: '2026-10-01', to: '2026-12-01' }, now).error, new RegExp(String(MAX_RANGE_DAYS)));
@@ -300,7 +452,43 @@ test('endpoint: one call returns the day, merged names, no job payload', async (
   assert.equal(row.firstAt, new Date(t0).toISOString());
   assert.deepEqual(day.others, { applications: 1, clients: 1 });
   assert.equal(body.method.idleGapMin, 15);
+  assert.deepEqual(body.method.dayWindow, { start: '08:00', end: '03:00', hours: 19, overnight: true });
   assert.ok(!JSON.stringify(body).includes('xxxxxxxx'), 'job descriptions never leave the server');
+});
+
+test('endpoint: start and end change which applies count', async () => {
+  await db().collection('jobdbs').insertMany([
+    job('Asha', ist('2026-12-01', '09:00')),
+    job('Asha', ist('2026-12-01', '20:00')),
+  ]);
+  const all = await (await fetch(`${base}/work-time?from=2026-12-01&to=2026-12-01`)).json();
+  assert.equal(all.days[0].rows[0].applications, 2);
+  const office = await (await fetch(`${base}/work-time?from=2026-12-01&to=2026-12-01&start=08:30&end=18:00`)).json();
+  assert.equal(office.days[0].rows[0].applications, 1);
+  assert.equal(office.method.dayWindow.end, '18:00');
+  const bad = await fetch(`${base}/work-time?from=2026-12-01&start=8`);
+  assert.equal(bad.status, 400);
+  assert.match((await bad.json()).error, /HH:MM/);
+});
+
+test('endpoint: opsTiming comes through as per-apply timing on a single day only', async () => {
+  const t0 = ist('2026-12-01', '10:00');
+  await db().collection('jobdbs').insertMany([
+    job('Asha', t0, { companyName: 'Acme', jobTitle: 'Data Analyst', jobID: 'j1', opsTiming: { firstOpenedAt: new Date(t0 - 9 * MIN), openedBy: 'Asha', downloadedAt: new Date(t0 - 4 * MIN), downloadedBy: 'Asha' } }),
+    job('Asha', t0 + 5 * MIN, { companyName: 'Beta', jobTitle: 'Engineer', jobID: 'j2' }),
+  ]);
+  const one = await (await fetch(`${base}/work-time?from=2026-12-01&to=2026-12-01`)).json();
+  const row = one.days[0].rows[0];
+  assert.deepEqual([row.timing.measured, row.timing.noStart, row.timing.medianMin], [1, 1, 4]);
+  assert.equal(row.applyTimes[0].company, 'Acme');
+  assert.equal(row.applyTimes[0].title, 'Data Analyst');
+  assert.equal(row.applyTimes[0].jobId, 'j1');
+  assert.equal(row.applyTimes[0].downloadedAt, new Date(t0 - 4 * MIN).toISOString());
+  assert.equal(row.applyTimes[1].status, 'no-start');
+  const many = await (await fetch(`${base}/work-time?from=2026-11-30&to=2026-12-01`)).json();
+  const mrow = many.days.find((d) => d.date === '2026-12-01').rows[0];
+  assert.equal(mrow.applyTimes, null);
+  assert.equal(mrow.timing.measured, 1);
 });
 
 test('endpoint: 400 with a message for a bad range', async () => {
