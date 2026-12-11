@@ -67,7 +67,7 @@ const REASON = {
   nothing_added: 'No roles added that day, so nothing to report',
   client_is_active: 'Client was active, so no alert',
   only_if_roles_added: 'Goes out only if 5+ roles were added and 5+ applied that day',
-  below_minimum: 'Fewer than 5 roles added or 5 applied that day, so not sent',
+  below_minimum: 'Fewer than 5 roles added and fewer than 5 applied that day, so not sent',
   sunday_hold: 'No client emails on Sundays, so this goes out Monday',
   no_payment_email: 'No payment email on file',
   'email: no_payment_email': 'No payment email on file',
@@ -151,7 +151,7 @@ function CoverageCard({ summary, error, onRetry }) {
             Reaches {coverage.covered} of {coverage.activeClients} active clients
           </p>
           <p className="mt-0.5 text-sm text-slate-500">
-            Every active, unpaused client gets it by email at 21:30 IST on days with at least 5 roles added and 5 applied. Never on Sundays.
+            Every client, paused or inactive too, gets it by email at 21:30 IST on days with at least 5 roles added or 5 applied. Never on Sundays.
           </p>
           {full ? (
             <p className="mt-0.5 text-sm text-emerald-700">Every active client is covered.</p>
