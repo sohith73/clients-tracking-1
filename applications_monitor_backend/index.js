@@ -96,6 +96,7 @@ import {
 } from './utils/notificationsLog.js';
 import { createWorkTimeHandler } from './utils/operatorWorkTime.js';
 import { parseClientMailsQuery, loadClientMailsOverview, relayAutoReject, isClientEmail } from './utils/clientMails.js';
+import { fetchAiResumeOverview, fetchAiResumeConfig, saveAiResumeConfig } from './utils/aiResumeProxy.js';
 import { OnboardingJobModel } from './OnboardingJobModel.js';
 import { ClientOperationsModel } from './ClientOperationsModel.js';
 import { setOtp, getOtp, deleteOtp, decrementAttempts, otpHash } from './utils/otpCache.js';
@@ -8556,6 +8557,28 @@ const setClientMailsAutoReject = async (req, res) => {
 };
 app.get('/api/client-mails/overview', verifyToken, verifyAdmin, getClientMailsOverview);
 app.post('/api/client-mails/:email/auto-reject', verifyToken, verifyAdmin, setClientMailsAutoReject);
+
+// AI Resume tab (admin only): relay to the dashboard backend's ops-gated
+// /ops/ai-resume routes. The dashboard owns the config and the queue; status
+// codes and bodies pass through (see utils/aiResumeProxy.js for the mapping).
+const aiResumeUpstream = () => ({ baseUrl: FLASHFIRE_API_BASE_URL, opsKey: FLASHFIRE_OPS_KEY });
+app.get('/api/ai-resume/overview', verifyToken, verifyAdmin, async (req, res) => {
+  const { status, body } = await fetchAiResumeOverview(aiResumeUpstream());
+  return res.status(status).json(body);
+});
+app.get('/api/ai-resume/config/:email', verifyToken, verifyAdmin, async (req, res) => {
+  const { status, body } = await fetchAiResumeConfig({ ...aiResumeUpstream(), email: req.params.email });
+  return res.status(status).json(body);
+});
+app.put('/api/ai-resume/config/:email', verifyToken, verifyAdmin, async (req, res) => {
+  const { status, body } = await saveAiResumeConfig({
+    ...aiResumeUpstream(),
+    email: req.params.email,
+    input: req.body,
+    updatedBy: req.user?.email || '',
+  });
+  return res.status(status).json(body);
+});
 
 // Extension report: visible to ALL authenticated users
 app.get('/api/extension-jobs-report', verifyToken, getExtensionJobsReport);

@@ -35,6 +35,7 @@ const NotificationsPage = React.lazy(() => import('./components/NotificationsPag
 const ClientMailsPage = React.lazy(() => import('./components/ClientMailsPage.jsx'));
 const ClientOnboarding = React.lazy(() => import('./components/ClientOnboarding.jsx'));
 const AdminSummariesPage = React.lazy(() => import('./components/AdminSummariesPage.jsx'));
+const AiResumePage = React.lazy(() => import('./components/AiResumePage.jsx'));
 const AutoExtensionReport = React.lazy(() => import('./components/AutoExtensionReport.jsx'));
 
 
@@ -71,6 +72,7 @@ const router = createBrowserRouter([
       { path: '/notifications', element: <Lazy><NotificationsPage /></Lazy> },
       { path: '/client-mails', element: <Lazy><ClientMailsPage /></Lazy> },
       { path: '/ai-summaries', element: <Lazy><AdminSummariesPage /></Lazy> },
+      { path: '/ai-resume', element: <Lazy><AiResumePage /></Lazy> },
       { path: '/auto-extension', element: <Lazy><AutoExtensionReport /></Lazy> }
     ]
   }

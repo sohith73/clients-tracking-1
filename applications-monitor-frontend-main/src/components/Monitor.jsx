@@ -2267,6 +2267,16 @@ const inactiveClients = clientsPostFilter.filter(c => c.status?.toLowerCase() ==
                 >
                   AI Summaries
                 </button>
+                {/* AI Resume engine + prompt per client. Admin only, same
+                    explicit allow as Auto Extension below. */}
+                {navUser?.role === 'admin' && (
+                  <button
+                    onClick={() => navigate('/ai-resume')}
+                    className="px-3 py-2 text-sm bg-rose-600 text-white rounded-lg hover:bg-rose-700 transition-colors font-medium"
+                  >
+                    AI Resume
+                  </button>
+                )}
                 {/* Autopilot run report. Admin only - it exposes every client's
                     scrape numbers and can trigger a run, so unlike the tabs
                     above it is gated by an explicit allow, not a deny-list. */}
