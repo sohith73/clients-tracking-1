@@ -687,7 +687,7 @@ export default function ClientJobAnalysis() {
   };
 
   const handleStatusChange = async (email, status) => {
-    if (userRole !== 'admin') {
+    if (userRole !== 'admin' && userRole !== 'bda_manager') {
       toast.error('Only admins can change client status');
       return;
     }
@@ -722,7 +722,7 @@ export default function ClientJobAnalysis() {
 
   /** value: 'new' | 'paused' | 'unpaused'. New = onboarding phase (no reminders); Paused = paused; Unpaused = active reminders. */
   const handlePhasePauseChange = async (email, value) => {
-    if (userRole !== 'admin') {
+    if (userRole !== 'admin' && userRole !== 'bda_manager') {
       toast.error('Only admins can change client phase/pause status');
       return;
     }
@@ -1154,6 +1154,8 @@ export default function ClientJobAnalysis() {
   );
 
   const isAdmin = userRole === 'admin';
+  // Status + Pause/Unpause/New dropdowns: admin and bda_manager.
+  const canEditStatusPhase = userRole === 'admin' || userRole === 'bda_manager';
   const bdaManager = isBdaManager();
   // Same people who manage JobRight credentials; the backend enforces it too.
   const canManageAppPassword = userRole === 'admin' || userRole === 'team_lead';
@@ -1925,7 +1927,7 @@ export default function ClientJobAnalysis() {
                       })()}
                     </td>
                     <td className="px-2 py-1">
-                      {userRole === 'admin' ? (
+                      {canEditStatusPhase ? (
                         <select
                           value={normalizedClientStatus}
                           onChange={(e) => handleStatusChange(r.email, e.target.value)}
@@ -1988,7 +1990,7 @@ export default function ClientJobAnalysis() {
                       {(() => {
                         const phaseValue = r.onboardingPhase ? 'new' : r.isPaused ? 'paused' : 'unpaused';
                         const phaseLabel = phaseValue === 'new' ? 'New' : phaseValue === 'paused' ? 'Paused' : 'Unpaused';
-                        return userRole === 'admin' ? (
+                        return canEditStatusPhase ? (
                           <select
                             value={phaseValue}
                             onChange={(e) => handlePhasePauseChange(r.email, e.target.value)}

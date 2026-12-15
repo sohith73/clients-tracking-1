@@ -29,6 +29,8 @@ const RegisterClient = () => {
   const [dashboardManagers, setDashboardManagers] = useState([]);
   const [loadingManagers, setLoadingManagers] = useState(false);
   const [clients, setClients] = useState([]);
+  // bda_manager only registers new clients; the existing-client list (and its Change Password buttons) is hidden for them.
+  const isBdaManager = (() => { try { return JSON.parse(localStorage.getItem('user') || '{}')?.role === 'bda_manager'; } catch { return false; } })();
   const [loadingClients, setLoadingClients] = useState(false);
   const [showForm, setShowForm] = useState(false);
 
@@ -113,7 +115,7 @@ const RegisterClient = () => {
     };
 
     fetchDashboardManagers();
-    fetchClients();
+    if (!isBdaManager) fetchClients();
   }, []);
 
   useEffect(() => {
@@ -470,7 +472,7 @@ const RegisterClient = () => {
         )}
 
         {/* Simple Clients Grid */}
-        {loadingClients ? (
+        {!isBdaManager && (loadingClients ? (
           <div className="text-center py-8">
             <div className="inline-flex items-center gap-2 text-gray-500">
               <div className="w-4 h-4 border-2 border-blue-400 border-t-transparent rounded-full animate-spin"></div>
@@ -524,7 +526,7 @@ const RegisterClient = () => {
               Add First Client
             </button>
           </div>
-        )}
+        ))}
 
         {/* Simple Registration Form Modal */}
         {showForm && (
