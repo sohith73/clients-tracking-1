@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React from 'react';
 import { Link, useLocation } from 'react-router-dom';
 
 // One navigation bar for the whole portal. App renders it above the routed page,
@@ -50,10 +50,7 @@ function navItemsFor(user) {
 export default function PortalNav({ user }) {
   const { pathname } = useLocation();
   const items = navItemsFor(user);
-  const [adminOnlyOpen, setAdminOnlyOpen] = useState(false);
   if (items.length === 0) return null;
-  // The "User" role sees the tab but may not open it: show an admin-only notice instead.
-  const isAdminOnlyTab = (item) => user?.role === 'bda_manager' && item.to === '/operators-performance-report';
 
   const isActive = (path) => {
     if (path === '/monitor-clients') return pathname === '/monitor-clients' || pathname === '/monitor' || pathname === '/';
@@ -70,7 +67,6 @@ export default function PortalNav({ user }) {
               key={item.label}
               to={item.to}
               aria-current={active ? 'page' : undefined}
-              onClick={isAdminOnlyTab(item) ? (e) => { e.preventDefault(); setAdminOnlyOpen(true); } : undefined}
               className={`px-4 py-2.5 text-sm rounded-lg transition-all duration-300 font-semibold relative text-white ${item.tone} ${
                 active ? 'shadow-xl scale-105 ring-2 ring-offset-2 ring-offset-blue-50 ring-white/40 border-2 border-white/50' : 'hover:shadow-md'
               }`}
@@ -81,28 +77,6 @@ export default function PortalNav({ user }) {
           );
         })}
       </div>
-      {adminOnlyOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="admin-only-title"
-          onClick={() => setAdminOnlyOpen(false)}
-        >
-          <div className="w-full max-w-sm rounded-xl bg-white p-6 text-center shadow-xl" onClick={(e) => e.stopPropagation()}>
-            <h2 id="admin-only-title" className="text-lg font-semibold text-gray-900">Admins only</h2>
-            <p className="mt-2 text-sm text-gray-600">Operators Performance is only available to admins. Please contact an admin if you need access.</p>
-            <button
-              type="button"
-              autoFocus
-              onClick={() => setAdminOnlyOpen(false)}
-              className="mt-5 rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-700"
-            >
-              OK
-            </button>
-          </div>
-        </div>
-      )}
     </nav>
   );
 }
