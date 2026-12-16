@@ -1249,9 +1249,6 @@ export default function ClientJobAnalysis() {
             >
               <span className="text-red-700 font-semibold">{summaryCounts.staleClients ?? 0}</span> No adds 1d+
             </button>
-            <span className="text-sm font-medium text-gray-700">
-              <span className="text-indigo-600 font-semibold">{summaryCounts.addedToday ?? 0}</span> Added today
-            </span>
             <span className="h-4 w-px bg-gray-300" aria-hidden="true" />
             {[
               { key: 'USA', label: 'USA', color: 'text-blue-600' },
