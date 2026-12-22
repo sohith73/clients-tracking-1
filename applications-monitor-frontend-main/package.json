@@ -9,7 +9,8 @@
     "build": "vite build",
     "lint": "eslint .",
     "preview": "vite preview",
-    "prod": "vite build && vite preview --port 3000"
+    "prod": "vite build && vite preview --port 3000",
+    "test": "node --test \"src/**/*.test.mjs\""
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.1.12",
