@@ -95,6 +95,7 @@ import {
   escapeRegex as escapeNotificationSearch, computeCoverage, ACTIVE_CLIENT_FILTER,
 } from './utils/notificationsLog.js';
 import { createWorkTimeHandler } from './utils/operatorWorkTime.js';
+import { createInterviewHandler } from './utils/interviewPerformance.js';
 import { appliedDatePatterns, performancePipeline } from './utils/operatorPerformance.js';
 import { parseClientMailsQuery, loadClientMailsOverview, relayAutoReject, isClientEmail } from './utils/clientMails.js';
 import { fetchAiResumeOverview, fetchAiResumeConfig, saveAiResumeConfig } from './utils/aiResumeProxy.js';
@@ -7526,16 +7527,21 @@ const getOperationsPerformanceReport = async (req, res) => {
         startDate,
         endDate,
         totalApplied: 0,
+        totalIncomplete: 0,
         operators: [],
-        performanceMap: {}
+        performanceMap: {},
+        incompleteMap: {}
       });
     }
 
     // Only complete applications count; see utils/operatorPerformance.js.
     const results = await JobModel.aggregate(performancePipeline({ operatorEmails, datePatterns })).allowDiskUse(true);
     const performanceMap = {};
+    const incompleteMap = {};
     results.forEach(r => {
-      performanceMap[(r.operatorEmail || '').toLowerCase()] = r.completedCount || 0;
+      const key = (r.operatorEmail || '').toLowerCase();
+      performanceMap[key] = r.completedCount || 0;
+      incompleteMap[key] = r.incompleteCount || 0;
     });
 
     const performanceData = allOperations.map(op => {
@@ -7543,19 +7549,23 @@ const getOperationsPerformanceReport = async (req, res) => {
       return {
         email: op.email,
         name: op.name || op.email.split('@')[0],
-        appliedCount: performanceMap[emailLower] || 0
+        appliedCount: performanceMap[emailLower] || 0,
+        incompleteCount: incompleteMap[emailLower] || 0
       };
     }).sort((a, b) => b.appliedCount - a.appliedCount);
 
     const totalApplied = performanceData.reduce((sum, op) => sum + op.appliedCount, 0);
+    const totalIncomplete = performanceData.reduce((sum, op) => sum + op.incompleteCount, 0);
 
     res.status(200).json({
       success: true,
       startDate,
       endDate,
       totalApplied,
+      totalIncomplete,
       operators: performanceData,
-      performanceMap
+      performanceMap,
+      incompleteMap
     });
   } catch (error) {
     console.error('Error in getOperationsPerformanceReport:', error);
@@ -7569,6 +7579,11 @@ app.get('/api/operations/performance-report', optionalVerifyToken, getOperations
 // sessions and breaks for a work day, built from apply timestamps. One read of
 // a few small fields per apply; the session maths is in utils/operatorWorkTime.js.
 app.get('/api/operations/work-time', verifyToken, verifyAdmin, createWorkTimeHandler(() => mongoose.connection.db));
+
+// Operators Performance > Interviews (admin only): interviews clients got in a
+// range (from their inbox scan) and the operator who applied to each job.
+// Matching rules are in utils/interviewPerformance.js.
+app.get('/api/operations/interview-performance', verifyToken, verifyAdmin, createInterviewHandler(() => mongoose.connection.db));
 
 /**
  * Shared stages: parse IST job timestamp and filter to inclusive [startDate,endDate] in IST.

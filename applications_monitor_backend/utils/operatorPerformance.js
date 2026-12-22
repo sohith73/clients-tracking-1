@@ -29,9 +29,11 @@ export function appliedDatePatterns(start, end) {
 const COUNTED_STATUS = /applied|reject|interview|offer/;
 
 /**
- * Aggregation over jobs: one row per operator, { operatorEmail, completedCount }.
- * Operators with no complete applications in the range still get a row when
- * they have any job in it, with completedCount 0.
+ * Aggregation over jobs: one row per operator,
+ * { operatorEmail, completedCount, incompleteCount }.
+ * incompleteCount is shown on the report as "subtracted" so operators can see
+ * what was left out; it never adds to completedCount.
+ * Operators with any job in the range get a row, even when both counts are 0.
  */
 export function performancePipeline({ operatorEmails, datePatterns }) {
   return [
@@ -43,29 +45,27 @@ export function performancePipeline({ operatorEmails, datePatterns }) {
       },
     },
     {
+      $addFields: {
+        _counted: {
+          $regexMatch: {
+            input: { $toLower: { $ifNull: ['$currentStatus', ''] } },
+            regex: COUNTED_STATUS.source,
+          },
+        },
+        _downloaded: { $eq: ['$downloaded', true] },
+      },
+    },
+    {
       $group: {
         _id: '$operatorEmail',
         completedCount: {
-          $sum: {
-            $cond: [
-              {
-                $and: [
-                  { $eq: ['$downloaded', true] },
-                  {
-                    $regexMatch: {
-                      input: { $toLower: { $ifNull: ['$currentStatus', ''] } },
-                      regex: COUNTED_STATUS.source,
-                    },
-                  },
-                ],
-              },
-              1,
-              0,
-            ],
-          },
+          $sum: { $cond: [{ $and: ['$_counted', '$_downloaded'] }, 1, 0] },
+        },
+        incompleteCount: {
+          $sum: { $cond: [{ $and: ['$_counted', { $not: ['$_downloaded'] }] }, 1, 0] },
         },
       },
     },
-    { $project: { _id: 0, operatorEmail: '$_id', completedCount: 1 } },
+    { $project: { _id: 0, operatorEmail: '$_id', completedCount: 1, incompleteCount: 1 } },
   ];
 }
