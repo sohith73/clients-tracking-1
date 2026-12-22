@@ -3,6 +3,14 @@ import { useNavigate, useSearchParams } from 'react-router-dom';
 import { TopPerformersBarChart, MonthlyLeaderboard, TeamPerformanceSummary } from './OperationsCharts';
 import { AnimatedCounter } from './AnimatedCounter';
 import OperatorWorkTime from './OperatorWorkTime';
+import {
+  INCENTIVE_TIERS,
+  formatIncentiveTierRange,
+  formatRupees,
+  getTierInfo,
+  getNextTierProgress,
+  payoutLabel,
+} from '../utils/operatorIncentives';
 
 const API_BASE = import.meta.env.VITE_BASE || "https://applications-monitor-api.flashfirejobs.com";
 
@@ -10,25 +18,6 @@ const getAuthHeaders = () => {
   const token = localStorage.getItem('authToken');
   return token ? { Authorization: `Bearer ${token}` } : {};
 };
-
-const INCENTIVE_TIERS = [
-  { min: 3500, max: Infinity, payout: 'Stipend + ₹5,000', color: 'from-purple-500 to-purple-600', bgColor: 'from-purple-50 to-purple-100', textColor: 'text-purple-700', borderColor: 'border-purple-200' },
-  { min: 3000, max: 3499, payout: 'Stipend + ₹4,000', color: 'from-indigo-500 to-indigo-600', bgColor: 'from-indigo-50 to-indigo-100', textColor: 'text-indigo-700', borderColor: 'border-indigo-200' },
-  { min: 2700, max: 2999, payout: 'Stipend + ₹3,000', color: 'from-blue-500 to-blue-600', bgColor: 'from-blue-50 to-blue-100', textColor: 'text-blue-700', borderColor: 'border-blue-200' },
-  { min: 2300, max: 2699, payout: 'Stipend + ₹2,500', color: 'from-cyan-500 to-cyan-600', bgColor: 'from-cyan-50 to-cyan-100', textColor: 'text-cyan-700', borderColor: 'border-cyan-200' },
-  { min: 2000, max: 2299, payout: 'Stipend + ₹1,500', color: 'from-teal-500 to-teal-600', bgColor: 'from-teal-50 to-teal-100', textColor: 'text-teal-700', borderColor: 'border-teal-200' },
-  { min: 1800, max: 1999, payout: 'Stipend + ₹500', color: 'from-green-500 to-green-600', bgColor: 'from-green-50 to-green-100', textColor: 'text-green-700', borderColor: 'border-green-200' },
-  { min: 1500, max: 1799, payout: 'Stipend only', color: 'from-slate-400 to-slate-500', bgColor: 'from-slate-50 to-slate-100', textColor: 'text-slate-700', borderColor: 'border-slate-200' },
-];
-
-const LOWEST_INCENTIVE_TIER_MIN = INCENTIVE_TIERS[INCENTIVE_TIERS.length - 1].min;
-
-function formatIncentiveTierRange(tier) {
-  if (tier.max === Infinity) {
-    return `${tier.min.toLocaleString()}+`;
-  }
-  return `${tier.min.toLocaleString()}–${tier.max.toLocaleString()}`;
-}
 
 // Work time reads every operator's apply times, so its API is admin only and
 // so is the tab. Everyone else sees the Applications view exactly as before.
@@ -64,8 +53,6 @@ export default function OperatorsPerformanceReport() {
   const [loading, setLoading] = useState(false);
   const [totalApplied, setTotalApplied] = useState(0);
   const [incentiveStructureExpanded, setIncentiveStructureExpanded] = useState(false);
-  const [notDownloadedMap, setNotDownloadedMap] = useState({});
-  const [notDownloadedByStatusMap, setNotDownloadedByStatusMap] = useState({});
 
   useEffect(() => {
     fetchOperations();
@@ -101,21 +88,17 @@ export default function OperatorsPerformanceReport() {
         setReportOperations(Array.isArray(data.operators) ? data.operators : null);
         setOperationsPerformance(data.performanceMap || {});
         setTotalApplied(data.totalApplied || 0);
-        setNotDownloadedMap(data.notDownloadedMap || {});
-        setNotDownloadedByStatusMap(data.notDownloadedByStatusMap || {});
       } else {
         console.error('Error fetching performance report');
         setReportOperations(null);
         setOperationsPerformance({});
         setTotalApplied(0);
-        setNotDownloadedByStatusMap({});
       }
     } catch (error) {
       console.error('Error fetching performance report:', error);
       setReportOperations(null);
       setOperationsPerformance({});
       setTotalApplied(0);
-      setNotDownloadedByStatusMap({});
     } finally {
       setLoading(false);
     }
@@ -136,64 +119,6 @@ export default function OperatorsPerformanceReport() {
     return `${month}/${day}/${year}`;
   };
 
-  const getTierInfo = (monthlyApplications) => {
-    if (monthlyApplications < LOWEST_INCENTIVE_TIER_MIN) {
-      return {
-        tier: `Under ${LOWEST_INCENTIVE_TIER_MIN.toLocaleString()}`,
-        payout: 'Stipend only',
-        tierIndex: -1,
-        min: 0,
-        max: LOWEST_INCENTIVE_TIER_MIN - 1,
-      };
-    }
-
-    for (let i = 0; i < INCENTIVE_TIERS.length; i++) {
-      const tier = INCENTIVE_TIERS[i];
-      if (monthlyApplications >= tier.min && monthlyApplications <= tier.max) {
-        return { ...tier, tierIndex: i, tier: formatIncentiveTierRange(tier) };
-      }
-    }
-
-    const top = INCENTIVE_TIERS[0];
-    return { ...top, tierIndex: 0, tier: formatIncentiveTierRange(top) };
-  };
-
-  // Get next tier and progress
-  const getNextTierProgress = (monthlyApplications) => {
-    const currentTier = getTierInfo(monthlyApplications);
-    
-    if (currentTier.tierIndex === -1) {
-      const nextTier = INCENTIVE_TIERS[INCENTIVE_TIERS.length - 1];
-      const progress = (monthlyApplications / nextTier.min) * 100;
-      return {
-        nextTier: nextTier,
-        progress: Math.min(progress, 100),
-        remaining: Math.max(0, nextTier.min - monthlyApplications)
-      };
-    }
-    
-    if (currentTier.tierIndex === 0) {
-      // Already at highest tier
-      return {
-        nextTier: null,
-        progress: 100,
-        remaining: 0
-      };
-    }
-    
-    // Get next tier
-    const nextTier = INCENTIVE_TIERS[currentTier.tierIndex - 1];
-    // Calculate progress from current tier min to next tier min
-    const range = nextTier.min - currentTier.min;
-    const progress = ((monthlyApplications - currentTier.min) / range) * 100;
-    
-    return {
-      nextTier: nextTier,
-      progress: Math.min(Math.max(progress, 0), 100),
-      remaining: Math.max(0, nextTier.min - monthlyApplications)
-    };
-  };
-
   const visibleOperations = reportOperations || operations;
 
   const sortedOperators = useMemo(() => {
@@ -202,13 +127,17 @@ export default function OperatorsPerformanceReport() {
         const emailKey = op.email?.toLowerCase();
         return {
           ...op,
-          applications: operationsPerformance[emailKey] || 0,
-          notDownloaded: notDownloadedMap[emailKey] || 0,
-          notDownloadedByStatus: notDownloadedByStatusMap[emailKey] || { applied: 0, rejected: 0, interviewing: 0, offer: 0 }
+          applications: operationsPerformance[emailKey] || 0
         };
       })
       .sort((a, b) => b.applications - a.applications);
-  }, [visibleOperations, operationsPerformance, notDownloadedMap, notDownloadedByStatusMap]);
+  }, [visibleOperations, operationsPerformance]);
+
+  // Rupees paid on top of the stipend, summed over the operators in this view.
+  const totalIncentive = useMemo(
+    () => sortedOperators.reduce((sum, op) => sum + getTierInfo(op.applications).bonus, 0),
+    [sortedOperators]
+  );
 
   // Tier distribution for operators who are at or above the lowest published slab
   const getTierDistribution = useMemo(() => {
@@ -330,7 +259,7 @@ export default function OperatorsPerformanceReport() {
                           <td className="px-4 py-3 text-sm font-medium text-slate-900">
                             {formatIncentiveTierRange(tier)}
                           </td>
-                          <td className="px-4 py-3 text-sm text-slate-700">{tier.payout}</td>
+                          <td className="px-4 py-3 text-sm text-slate-700">{payoutLabel(tier.bonus)}</td>
                         </tr>
                       ))}
                     </tbody>
@@ -338,7 +267,7 @@ export default function OperatorsPerformanceReport() {
                 </div>
                 <div className="mt-4 p-3 bg-blue-50 border border-blue-200 rounded-lg">
                   <p className="text-xs text-blue-800">
-                    <strong>Note:</strong> Tiers are calculated based on actual applications in the selected date range. Select a date range to see current tier status for each operator.
+                    <strong>Note:</strong> Tiers and incentives use complete applications in the selected date range. Incomplete applications are not counted. Below {INCENTIVE_TIERS[INCENTIVE_TIERS.length - 1].min.toLocaleString()} it is stipend only.
                   </p>
                 </div>
               </div>
@@ -393,18 +322,6 @@ export default function OperatorsPerformanceReport() {
                     Showing jobs applied from {formatDateForDisplay(startDate)} to {formatDateForDisplay(endDate)}
                   </span>
                 </div>
-                {Object.keys(notDownloadedByStatusMap).length > 0 && (() => {
-                  const totalIncomplete = Object.values(notDownloadedByStatusMap).reduce(
-                    (sum, s) => sum + (s.applied || 0) + (s.rejected || 0) + (s.interviewing || 0) + (s.offer || 0),
-                    0
-                  );
-                  if (totalIncomplete === 0) return null;
-                  return (
-                    <span className="text-red-600 font-semibold text-sm">
-                      {totalIncomplete.toLocaleString()} Incomplete Applications
-                    </span>
-                  );
-                })()}
               </div>
             </div>
           )}
@@ -425,50 +342,29 @@ export default function OperatorsPerformanceReport() {
         {view === 'applications' && !loading && startDate && endDate && (
           <>
             <div className="bg-white rounded-lg shadow-sm border border-slate-200 p-6 mb-6">
-              {(() => {
-                const totalNotDownloaded = Object.values(notDownloadedMap).reduce((sum, v) => sum + v, 0);
-                const teamDlRate = totalApplied > 0 ? Math.round(((totalApplied - totalNotDownloaded) / totalApplied) * 100) : 100;
-                const rateColor = teamDlRate >= 80 ? 'green' : teamDlRate >= 50 ? 'amber' : 'red';
-                const gradients = {
-                  green: { bg: 'from-emerald-50 to-emerald-100', border: 'border-emerald-200', text: 'text-emerald-700', bold: 'text-emerald-900', sub: 'text-emerald-600' },
-                  amber: { bg: 'from-amber-50 to-amber-100', border: 'border-amber-200', text: 'text-amber-700', bold: 'text-amber-900', sub: 'text-amber-600' },
-                  red: { bg: 'from-red-50 to-red-100', border: 'border-red-200', text: 'text-red-700', bold: 'text-red-900', sub: 'text-red-600' }
-                };
-                const g = gradients[rateColor];
-                return (
-                  <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                    <div className="bg-gradient-to-br from-blue-50 to-blue-100 rounded-xl p-6 border border-blue-200">
-                      <div className="text-sm font-semibold text-blue-700 mb-2">Total Applications</div>
-                      <div className="text-3xl font-bold text-blue-900">
-                        <AnimatedCounter value={totalApplied} loading={loading} />
-                      </div>
-                      <div className="text-xs text-blue-600 mt-1">In selected date range</div>
-                    </div>
-
-                    <div className="bg-gradient-to-br from-green-50 to-green-100 rounded-xl p-6 border border-green-200">
-                      <div className="text-sm font-semibold text-green-700 mb-2">Active Operators</div>
-                      <div className="text-3xl font-bold text-green-900">
-                        {sortedOperators.filter(op => op.applications > 0).length}
-                      </div>
-                      <div className="text-xs text-green-600 mt-1">With applications</div>
-                    </div>
-
-                    <div className={`bg-gradient-to-br ${g.bg} rounded-xl p-6 border ${g.border}`}>
-                      <div className={`text-sm font-semibold ${g.text} mb-2`}>Incomplete Applications Rate</div>
-                      <div className={`text-3xl font-bold ${g.bold}`}>{teamDlRate}%</div>
-                      <div className="w-full bg-white/50 rounded-full h-2 mt-2">
-                        <div
-                          className={`h-2 rounded-full transition-all duration-700 ${rateColor === 'green' ? 'bg-emerald-500' : rateColor === 'amber' ? 'bg-amber-500' : 'bg-red-500'}`}
-                          style={{ width: `${teamDlRate}%` }}
-                        />
-                      </div>
-                      <div className={`text-xs ${g.sub} mt-1`}>
-                        {Object.values(notDownloadedByStatusMap).reduce((sum, s) => sum + (s.applied || 0) + (s.rejected || 0) + (s.interviewing || 0) + (s.offer || 0), 0).toLocaleString()} Incomplete Applications
-                      </div>
-                    </div>
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                <div className="bg-gradient-to-br from-blue-50 to-blue-100 rounded-xl p-6 border border-blue-200">
+                  <div className="text-sm font-semibold text-blue-700 mb-2">Total Applications</div>
+                  <div className="text-3xl font-bold text-blue-900">
+                    <AnimatedCounter value={totalApplied} loading={loading} />
                   </div>
-                );
-              })()}
+                  <div className="text-xs text-blue-600 mt-1">Complete applications in selected date range</div>
+                </div>
+
+                <div className="bg-gradient-to-br from-green-50 to-green-100 rounded-xl p-6 border border-green-200">
+                  <div className="text-sm font-semibold text-green-700 mb-2">Active Operators</div>
+                  <div className="text-3xl font-bold text-green-900">
+                    {sortedOperators.filter(op => op.applications > 0).length}
+                  </div>
+                  <div className="text-xs text-green-600 mt-1">With applications</div>
+                </div>
+
+                <div className="bg-gradient-to-br from-purple-50 to-purple-100 rounded-xl p-6 border border-purple-200">
+                  <div className="text-sm font-semibold text-purple-700 mb-2">Total Incentives</div>
+                  <div className="text-3xl font-bold text-purple-900">{formatRupees(totalIncentive)}</div>
+                  <div className="text-xs text-purple-600 mt-1">On top of stipends, {sortedOperators.filter(op => getTierInfo(op.applications).bonus > 0).length} operators earning</div>
+                </div>
+              </div>
             </div>
 
             {/* Tier Distribution Summary */}
@@ -507,21 +403,18 @@ export default function OperatorsPerformanceReport() {
                 <TeamPerformanceSummary 
                   operations={visibleOperations} 
                   operationsPerformance={operationsPerformance}
-                  notDownloadedMap={notDownloadedMap}
                   loading={loading}
                 />
                 
                 <TopPerformersBarChart 
                   operations={visibleOperations} 
                   operationsPerformance={operationsPerformance}
-                  notDownloadedMap={notDownloadedMap}
                   loading={loading}
                 />
                 
                 <MonthlyLeaderboard
                   operations={visibleOperations}
                   operationsPerformance={operationsPerformance}
-                  notDownloadedMap={notDownloadedMap}
                 />
 
                 <div className="bg-white rounded-lg shadow-sm border border-slate-200 p-6">
@@ -534,8 +427,8 @@ export default function OperatorsPerformanceReport() {
                           <th className="px-4 py-3 text-left text-xs font-semibold text-slate-700 uppercase">Operator Name</th>
                           <th className="px-4 py-3 text-left text-xs font-semibold text-slate-700 uppercase">Email</th>
                           <th className="px-4 py-3 text-right text-xs font-semibold text-slate-700 uppercase">Applications</th>
-                          <th className="px-4 py-3 text-center text-xs font-semibold text-slate-700 uppercase">Processing Rate</th>
                           <th className="px-4 py-3 text-left text-xs font-semibold text-slate-700 uppercase">Current Tier</th>
+                          <th className="px-4 py-3 text-right text-xs font-semibold text-slate-700 uppercase">Incentive</th>
                           <th className="px-4 py-3 text-left text-xs font-semibold text-slate-700 uppercase">Progress to Next Tier</th>
                           <th className="px-4 py-3 text-right text-xs font-semibold text-slate-700 uppercase">Percentage</th>
                         </tr>
@@ -567,50 +460,26 @@ export default function OperatorsPerformanceReport() {
                               <td className="px-4 py-3 text-sm font-bold text-slate-900 text-right">
                                 {operator.applications.toLocaleString()}
                               </td>
-                              {(() => {
-                                const dlRate = operator.applications > 0
-                                  ? Math.round(((operator.applications - operator.notDownloaded) / operator.applications) * 100)
-                                  : 100;
-                                const rateColor = dlRate >= 80 ? 'green' : dlRate >= 50 ? 'yellow' : 'red';
-                                const colorMap = {
-                                  green: { badge: 'bg-green-100 text-green-700 border-green-200', bar: 'bg-green-500' },
-                                  yellow: { badge: 'bg-yellow-100 text-yellow-700 border-yellow-200', bar: 'bg-yellow-500' },
-                                  red: { badge: 'bg-red-100 text-red-700 border-red-200', bar: 'bg-red-500' }
-                                };
-                                const colors = colorMap[rateColor];
-                                return (
-                                  <td className="px-4 py-3">
-                                    <div className="flex flex-col items-center gap-1">
-                                      <span className={`inline-flex items-center px-2 py-0.5 rounded-full text-xs font-bold border ${colors.badge}`}>
-                                        {dlRate}%
-                                      </span>
-                                      <div className="w-16 bg-slate-200 rounded-full h-1.5">
-                                        <div
-                                          className={`${colors.bar} h-1.5 rounded-full transition-all duration-500`}
-                                          style={{ width: `${dlRate}%` }}
-                                        />
-                                      </div>
-                                      {(() => {
-                                        const operatorIncomplete = (operator.notDownloadedByStatus?.applied || 0) + (operator.notDownloadedByStatus?.rejected || 0) + (operator.notDownloadedByStatus?.interviewing || 0) + (operator.notDownloadedByStatus?.offer || 0);
-                                        return operatorIncomplete > 0 && (
-                                          <span className="text-[10px] text-red-400">{operatorIncomplete} Incomplete Applications</span>
-                                        );
-                                      })()}
-                                    </div>
-                                  </td>
-                                );
-                              })()}
                               <td className="px-4 py-3">
-                                <div className={`inline-flex items-center px-3 py-1 rounded-full text-xs font-semibold bg-gradient-to-r ${tierInfo.bgColor || 'from-slate-100 to-slate-200'} border ${tierInfo.borderColor || 'border-slate-300'} ${tierInfo.textColor || 'text-slate-700'}`}>
+                                <div className={`inline-flex items-center whitespace-nowrap px-3 py-1 rounded-full text-xs font-semibold bg-gradient-to-r ${tierInfo.bgColor || 'from-slate-100 to-slate-200'} border ${tierInfo.borderColor || 'border-slate-300'} ${tierInfo.textColor || 'text-slate-700'}`}>
                                   {tierInfo.tier}
                                 </div>
-                                <div className="text-xs text-slate-500 mt-1">{tierInfo.payout}</div>
+                              </td>
+                              <td className="px-4 py-3 text-right">
+                                {tierInfo.bonus > 0 ? (
+                                  <>
+                                    <div className="text-sm font-bold text-slate-900">{formatRupees(tierInfo.bonus)}</div>
+                                    <div className="text-xs text-slate-500">+ stipend</div>
+                                  </>
+                                ) : (
+                                  <div className="text-xs font-medium text-slate-500">Stipend only</div>
+                                )}
                               </td>
                               <td className="px-4 py-3">
                                 {nextTierProgress.nextTier ? (
                                   <div className="space-y-1">
-                                    <div className="flex items-center justify-between text-xs text-slate-600 mb-1">
-                                      <span>Next: {formatIncentiveTierRange(nextTierProgress.nextTier)}</span>
+                                    <div className="flex items-center justify-between gap-2 text-xs text-slate-600 mb-1">
+                                      <span className="whitespace-nowrap">Next: {formatIncentiveTierRange(nextTierProgress.nextTier)}</span>
                                       <span className="font-semibold">{Math.round(nextTierProgress.progress)}%</span>
                                     </div>
                                     <div className="w-full bg-slate-200 rounded-full h-2">

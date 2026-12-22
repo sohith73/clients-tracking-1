@@ -95,6 +95,7 @@ import {
   escapeRegex as escapeNotificationSearch, computeCoverage, ACTIVE_CLIENT_FILTER,
 } from './utils/notificationsLog.js';
 import { createWorkTimeHandler } from './utils/operatorWorkTime.js';
+import { appliedDatePatterns, performancePipeline } from './utils/operatorPerformance.js';
 import { parseClientMailsQuery, loadClientMailsOverview, relayAutoReject, isClientEmail } from './utils/clientMails.js';
 import { fetchAiResumeOverview, fetchAiResumeConfig, saveAiResumeConfig } from './utils/aiResumeProxy.js';
 import { OnboardingJobModel } from './OnboardingJobModel.js';
@@ -7508,17 +7509,7 @@ const getOperationsPerformanceReport = async (req, res) => {
     const end = new Date(endDate);
     end.setHours(23, 59, 59, 999);
 
-    const datePatterns = [];
-    const currentDate = new Date(start);
-    while (currentDate <= end) {
-      const day = currentDate.getDate();
-      const month = currentDate.getMonth() + 1;
-      const year = currentDate.getFullYear();
-      const dayPattern = day < 10 ? `[0]?${day}` : `${day}`;
-      const monthPattern = month < 10 ? `[0]?${month}` : `${month}`;
-      datePatterns.push(new RegExp(`^${dayPattern}/${monthPattern}/${year}(?=$|\\D)`));
-      currentDate.setDate(currentDate.getDate() + 1);
-    }
+    const datePatterns = appliedDatePatterns(start, end);
 
     let allOperations = await OperationsModel.find().select('email name').lean();
 
@@ -7540,139 +7531,11 @@ const getOperationsPerformanceReport = async (req, res) => {
       });
     }
 
-    const pipeline = [
-      {
-        $match: {
-          operatorEmail: { $in: operatorEmails },
-          appliedDate: { $exists: true, $nin: [null, ''] },
-          $or: datePatterns.map(pattern => ({ appliedDate: { $regex: pattern } }))
-        }
-      },
-      {
-        $addFields: {
-          _statusLower: { $toLower: { $ifNull: ['$currentStatus', ''] } },
-          _isCountedStatus: {
-            $or: [
-              { $regexMatch: { input: { $toLower: { $ifNull: ['$currentStatus', ''] } }, regex: 'applied' } },
-              { $regexMatch: { input: { $toLower: { $ifNull: ['$currentStatus', ''] } }, regex: 'reject' } },
-              { $regexMatch: { input: { $toLower: { $ifNull: ['$currentStatus', ''] } }, regex: 'interview' } },
-              { $regexMatch: { input: { $toLower: { $ifNull: ['$currentStatus', ''] } }, regex: 'offer' } }
-            ]
-          },
-          _isIncompleteColumn: {
-            $or: [
-              { $regexMatch: { input: { $toLower: { $ifNull: ['$currentStatus', ''] } }, regex: 'applied' } },
-              { $regexMatch: { input: { $toLower: { $ifNull: ['$currentStatus', ''] } }, regex: 'reject' } },
-              { $regexMatch: { input: { $toLower: { $ifNull: ['$currentStatus', ''] } }, regex: 'interview' } },
-              { $regexMatch: { input: { $toLower: { $ifNull: ['$currentStatus', ''] } }, regex: 'offer' } }
-            ]
-          }
-        }
-      },
-      {
-        $group: {
-          _id: '$operatorEmail',
-          appliedCount: { $sum: { $cond: ['$_isCountedStatus', 1, 0] } },
-          notDownloadedCount: {
-            $sum: {
-              $cond: [
-                {
-                  $and: [
-                    { $ne: ['$downloaded', true] },
-                    '$_isIncompleteColumn'
-                  ]
-                },
-                1,
-                0
-              ]
-            }
-          },
-          notDownloadedApplied: {
-            $sum: {
-              $cond: [
-                {
-                  $and: [
-                    { $ne: ['$downloaded', true] },
-                    { $regexMatch: { input: '$_statusLower', regex: 'applied' } }
-                  ]
-                },
-                1,
-                0
-              ]
-            }
-          },
-          notDownloadedRejected: {
-            $sum: {
-              $cond: [
-                {
-                  $and: [
-                    { $ne: ['$downloaded', true] },
-                    { $regexMatch: { input: '$_statusLower', regex: 'reject' } }
-                  ]
-                },
-                1,
-                0
-              ]
-            }
-          },
-          notDownloadedInterviewing: {
-            $sum: {
-              $cond: [
-                {
-                  $and: [
-                    { $ne: ['$downloaded', true] },
-                    { $regexMatch: { input: '$_statusLower', regex: 'interview' } }
-                  ]
-                },
-                1,
-                0
-              ]
-            }
-          },
-          notDownloadedOffer: {
-            $sum: {
-              $cond: [
-                {
-                  $and: [
-                    { $ne: ['$downloaded', true] },
-                    { $regexMatch: { input: '$_statusLower', regex: 'offer' } }
-                  ]
-                },
-                1,
-                0
-              ]
-            }
-          }
-        }
-      },
-      {
-        $project: {
-          _id: 0,
-          operatorEmail: '$_id',
-          appliedCount: 1,
-          notDownloadedCount: 1,
-          notDownloadedApplied: 1,
-          notDownloadedRejected: 1,
-          notDownloadedInterviewing: 1,
-          notDownloadedOffer: 1
-        }
-      }
-    ];
-
-    const results = await JobModel.aggregate(pipeline).allowDiskUse(true);
+    // Only complete applications count; see utils/operatorPerformance.js.
+    const results = await JobModel.aggregate(performancePipeline({ operatorEmails, datePatterns })).allowDiskUse(true);
     const performanceMap = {};
-    const notDownloadedMap = {};
-    const notDownloadedByStatusMap = {};
     results.forEach(r => {
-      const emailKey = (r.operatorEmail || '').toLowerCase();
-      performanceMap[emailKey] = r.appliedCount;
-      notDownloadedMap[emailKey] = r.notDownloadedCount || 0;
-      notDownloadedByStatusMap[emailKey] = {
-        applied: r.notDownloadedApplied || 0,
-        rejected: r.notDownloadedRejected || 0,
-        interviewing: r.notDownloadedInterviewing || 0,
-        offer: r.notDownloadedOffer || 0
-      };
+      performanceMap[(r.operatorEmail || '').toLowerCase()] = r.completedCount || 0;
     });
 
     const performanceData = allOperations.map(op => {
@@ -7680,9 +7543,7 @@ const getOperationsPerformanceReport = async (req, res) => {
       return {
         email: op.email,
         name: op.name || op.email.split('@')[0],
-        appliedCount: performanceMap[emailLower] || 0,
-        notDownloadedCount: notDownloadedMap[emailLower] || 0,
-        notDownloadedByStatus: notDownloadedByStatusMap[emailLower] || { applied: 0, rejected: 0, interviewing: 0, offer: 0 }
+        appliedCount: performanceMap[emailLower] || 0
       };
     }).sort((a, b) => b.appliedCount - a.appliedCount);
 
@@ -7694,9 +7555,7 @@ const getOperationsPerformanceReport = async (req, res) => {
       endDate,
       totalApplied,
       operators: performanceData,
-      performanceMap,
-      notDownloadedMap,
-      notDownloadedByStatusMap
+      performanceMap
     });
   } catch (error) {
     console.error('Error in getOperationsPerformanceReport:', error);
