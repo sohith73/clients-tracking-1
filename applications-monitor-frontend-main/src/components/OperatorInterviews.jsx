@@ -6,13 +6,20 @@
 // GET /api/operations/interview-performance?from=&to=. Matching an interview
 // to a job (company, then title) happens server side, in
 // applications_monitor_backend/utils/interviewPerformance.js.
+//
+// Every operator is listed, zero interviews included, with their complete
+// applications in the same range and interviews per application. "Mark as
+// left" moves someone into the collapsed "Left operators" list
+// (PUT /api/operations/interview-performance/left). The interview list renders
+// in pages as you scroll, so a long range stays quick.
 
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { apiFetch, isAbortError } from '../utils/apiClient';
 
 const TZ = 'Asia/Kolkata';
 const IST_OFFSET_MS = 330 * 60 * 1000;
 const UNMATCHED = '__unmatched__';
+const PAGE = 25;
 
 const istToday = () => new Date(Date.now() + IST_OFFSET_MS).toISOString().slice(0, 10);
 
@@ -50,6 +57,92 @@ function fmtApplied(value) {
   return d.toLocaleDateString('en-IN', { day: 'numeric', month: 'short', timeZone: 'UTC' });
 }
 
+/** "0.48%" and "1 in 208" for interviews per complete application. */
+function rateParts(op) {
+  if (op.rate == null) return { pct: '-', oneIn: '' };
+  return {
+    pct: `${(op.rate * 100).toFixed(2)}%`,
+    oneIn: op.interviews ? `1 in ${Math.round(op.applied / op.interviews).toLocaleString()}` : '',
+  };
+}
+
+const smallButton =
+  'whitespace-nowrap rounded-md border border-slate-200 px-2.5 py-1 text-xs font-semibold focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 disabled:opacity-50 disabled:cursor-not-allowed';
+
+function OperatorRow({ op, rank, totalInterviews, filter, setFilter, onLeft, busy }) {
+  const { pct, oneIn } = rateParts(op);
+  return (
+    <tr className={filter === op.key ? 'bg-indigo-50' : 'hover:bg-slate-50'}>
+      <td className="px-4 py-3 text-sm font-semibold text-slate-900">{rank}</td>
+      <td className="px-4 py-3 text-sm font-medium text-slate-900">
+        {op.name}
+        {op.email && <div className="text-xs text-slate-500">{op.email}</div>}
+        {op.left && op.leftAt && <div className="text-xs text-slate-400">Left on {fmtDay(op.leftAt)}</div>}
+      </td>
+      <td className="px-4 py-3 text-sm text-slate-700 text-right tabular-nums">{op.applied == null ? '-' : op.applied.toLocaleString()}</td>
+      <td className={`px-4 py-3 text-sm font-bold text-right tabular-nums ${op.interviews ? 'text-slate-900' : 'text-slate-400'}`}>{op.interviews}</td>
+      <td className="px-4 py-3 text-sm text-right tabular-nums">
+        <div className={op.interviews ? 'text-slate-900 font-semibold' : 'text-slate-400'}>{pct}</div>
+        {oneIn && <div className="text-xs text-slate-500">{oneIn}</div>}
+      </td>
+      <td className="px-4 py-3 text-sm text-slate-600 text-right tabular-nums">
+        {totalInterviews ? `${((op.interviews / totalInterviews) * 100).toFixed(1)}%` : '-'}
+      </td>
+      <td className="px-4 py-3">
+        <div className="flex justify-end gap-2">
+          {op.interviews > 0 && (
+            <button
+              type="button"
+              aria-pressed={filter === op.key}
+              onClick={() => setFilter(filter === op.key ? '' : op.key)}
+              className={`${smallButton} text-indigo-700 hover:bg-indigo-50`}
+            >
+              {filter === op.key ? 'Show all' : 'Show interviews'}
+            </button>
+          )}
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => onLeft(op, !op.left)}
+            aria-label={op.left ? `Mark ${op.name} as active` : `Mark ${op.name} as left`}
+            className={`${smallButton} ${op.left ? 'text-emerald-700 hover:bg-emerald-50' : 'text-slate-500 hover:bg-slate-100'}`}
+          >
+            {busy ? 'Saving...' : op.left ? 'Mark active' : 'Mark as left'}
+          </button>
+        </div>
+      </td>
+    </tr>
+  );
+}
+
+// Shared by the active and the left table, so their columns line up.
+function OperatorTableHead() {
+  return (
+    <>
+      <colgroup>
+        <col className="w-20" />
+        <col />
+        <col className="w-28" />
+        <col className="w-28" />
+        <col className="w-36" />
+        <col className="w-24" />
+        <col className="w-72" />
+      </colgroup>
+      <thead className="bg-slate-50">
+      <tr>
+        <th scope="col" className="px-4 py-3 text-left text-xs font-semibold text-slate-700 uppercase">Rank</th>
+        <th scope="col" className="px-4 py-3 text-left text-xs font-semibold text-slate-700 uppercase">Operator</th>
+        <th scope="col" className="px-4 py-3 text-right text-xs font-semibold text-slate-700 uppercase" title="Complete applications in this range, the Applications tab's number">Applied</th>
+        <th scope="col" className="px-4 py-3 text-right text-xs font-semibold text-slate-700 uppercase">Interviews</th>
+        <th scope="col" className="px-4 py-3 text-right text-xs font-semibold text-slate-700 uppercase" title="Interviews per complete application in this range">Interview rate</th>
+        <th scope="col" className="px-4 py-3 text-right text-xs font-semibold text-slate-700 uppercase">Share</th>
+        <th scope="col" className="px-4 py-3"><span className="sr-only">Actions</span></th>
+      </tr>
+      </thead>
+    </>
+  );
+}
+
 function StatCard({ label, value, sub, tone }) {
   return (
     <div className={`rounded-xl border p-5 ${tone}`}>
@@ -85,6 +178,10 @@ export default function OperatorInterviews() {
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
   const [filter, setFilter] = useState('');
+  const [busyKey, setBusyKey] = useState('');
+  const [actionError, setActionError] = useState('');
+  const [shown, setShown] = useState(PAGE);
+  const sentinel = useRef(null);
 
   useEffect(() => {
     const ctrl = new AbortController();
@@ -116,16 +213,51 @@ export default function OperatorInterviews() {
     setRange((r) => ({ ...r, [field]: value }));
   };
 
+  // Keyed on the rows array itself, so marking someone left does not reset the scroll.
+  const allRows = data?.rows;
   const rows = useMemo(() => {
-    const all = data?.rows || [];
+    const all = allRows || [];
     if (!filter) return all;
     if (filter === UNMATCHED) return all.filter((r) => !r.appliedBy);
     return all.filter((r) => r.appliedBy?.key === filter);
-  }, [data, filter]);
+  }, [allRows, filter]);
 
-  const totals = data?.totals || { interviews: 0, clients: 0, attributed: 0, unattributed: 0 };
-  const operators = data?.operators || [];
+  const totals = data?.totals || { interviews: 0, clients: 0, attributed: 0, unattributed: 0, applied: 0 };
+  const operators = useMemo(() => data?.operators || [], [data]);
+  const active = useMemo(() => operators.filter((o) => !o.left), [operators]);
+  const leftOps = useMemo(() => operators.filter((o) => o.left), [operators]);
   const filterLabel = filter === UNMATCHED ? 'No matching job' : operators.find((o) => o.key === filter)?.name;
+
+  // A new range or filter starts the list from the top again.
+  useEffect(() => setShown(PAGE), [rows]);
+
+  // Infinite scroll: render the next page when the end of the list comes near.
+  const hasMore = shown < rows.length;
+  useEffect(() => {
+    const el = sentinel.current;
+    if (!el || !hasMore) return undefined;
+    const io = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) setShown((n) => n + PAGE);
+      },
+      { rootMargin: '400px 0px' },
+    );
+    io.observe(el);
+    return () => io.disconnect();
+  }, [hasMore, shown]);
+
+  const markLeft = useCallback(async (op, left) => {
+    setBusyKey(op.key);
+    setActionError('');
+    try {
+      const res = await apiFetch('/api/operations/interview-performance/left', { method: 'PUT', body: { key: op.key, name: op.name, left } });
+      setData((d) => d && { ...d, operators: d.operators.map((o) => (o.key === op.key ? { ...o, left: res.left, leftAt: res.leftAt } : o)) });
+    } catch (err) {
+      setActionError(`Could not update ${op.name}: ${err.message || 'request failed'}`);
+    } finally {
+      setBusyKey('');
+    }
+  }, []);
 
   return (
     <div className="space-y-6">
@@ -178,7 +310,12 @@ export default function OperatorInterviews() {
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
             <StatCard label="Interviews" value={totals.interviews} sub="One per client and company" tone="bg-indigo-50 border-indigo-200 text-indigo-900" />
             <StatCard label="Clients" value={totals.clients} sub="Got at least one interview" tone="bg-emerald-50 border-emerald-200 text-emerald-900" />
-            <StatCard label="Applied by an operator" value={totals.attributed} sub="Matched to a Flashfire application" tone="bg-sky-50 border-sky-200 text-sky-900" />
+            <StatCard
+              label="Applied by an operator"
+              value={totals.attributed}
+              sub={totals.applied && totals.attributed ? `1 per ${Math.round(totals.applied / totals.attributed).toLocaleString()} complete applications` : 'Matched to a Flashfire application'}
+              tone="bg-sky-50 border-sky-200 text-sky-900"
+            />
             <StatCard label="No matching job" value={totals.unattributed} sub="No applied job at that company" tone="bg-slate-50 border-slate-200 text-slate-800" />
           </div>
 
@@ -190,64 +327,86 @@ export default function OperatorInterviews() {
           ) : (
             <>
               <div className="bg-white rounded-lg shadow-sm border border-slate-200 p-6 mb-6">
-                <h3 className="text-lg font-semibold text-slate-900 mb-4">Interviews by operator</h3>
+                <h3 className="text-lg font-semibold text-slate-900 mb-1">Interviews by operator</h3>
+                <p className="text-xs text-slate-500 mb-4">Applied is complete applications in this range. Interview rate is interviews per complete application.</p>
+                {actionError && (
+                  <div role="alert" className="mb-4 rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-700">
+                    {actionError}
+                  </div>
+                )}
                 <div className="overflow-x-auto">
-                  <table className="w-full">
-                    <thead className="bg-slate-50">
-                      <tr>
-                        <th scope="col" className="px-4 py-3 text-left text-xs font-semibold text-slate-700 uppercase">Rank</th>
-                        <th scope="col" className="px-4 py-3 text-left text-xs font-semibold text-slate-700 uppercase">Operator</th>
-                        <th scope="col" className="px-4 py-3 text-right text-xs font-semibold text-slate-700 uppercase">Interviews</th>
-                        <th scope="col" className="px-4 py-3 text-right text-xs font-semibold text-slate-700 uppercase">Clients</th>
-                        <th scope="col" className="px-4 py-3 text-right text-xs font-semibold text-slate-700 uppercase">Share</th>
-                        <th scope="col" className="px-4 py-3"><span className="sr-only">Show</span></th>
-                      </tr>
-                    </thead>
+                  <table className="w-full min-w-[56rem] table-fixed">
+                    <OperatorTableHead />
                     <tbody className="divide-y divide-slate-200">
-                      {operators.map((op, i) => (
-                        <tr key={op.key} className={filter === op.key ? 'bg-indigo-50' : 'hover:bg-slate-50'}>
-                          <td className="px-4 py-3 text-sm font-semibold text-slate-900">#{i + 1}</td>
-                          <td className="px-4 py-3 text-sm font-medium text-slate-900">
-                            {op.name}
-                            {op.email && <div className="text-xs text-slate-500">{op.email}</div>}
-                          </td>
-                          <td className="px-4 py-3 text-sm font-bold text-slate-900 text-right">{op.interviews}</td>
-                          <td className="px-4 py-3 text-sm text-slate-700 text-right">{op.clients}</td>
-                          <td className="px-4 py-3 text-sm text-slate-600 text-right">{((op.interviews / totals.interviews) * 100).toFixed(1)}%</td>
-                          <td className="px-4 py-3 text-right">
-                            <button
-                              type="button"
-                              aria-pressed={filter === op.key}
-                              onClick={() => setFilter(filter === op.key ? '' : op.key)}
-                              className="whitespace-nowrap rounded-md border border-slate-200 px-2.5 py-1 text-xs font-semibold text-indigo-700 hover:bg-indigo-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
-                            >
-                              {filter === op.key ? 'Show all' : 'Show interviews'}
-                            </button>
-                          </td>
-                        </tr>
+                      {active.map((op, i) => (
+                        <OperatorRow
+                          key={op.key}
+                          op={op}
+                          rank={`#${i + 1}`}
+                          totalInterviews={totals.interviews}
+                          filter={filter}
+                          setFilter={setFilter}
+                          onLeft={markLeft}
+                          busy={busyKey === op.key}
+                        />
                       ))}
                       {totals.unattributed > 0 && (
                         <tr className={filter === UNMATCHED ? 'bg-indigo-50' : 'hover:bg-slate-50'}>
                           <td className="px-4 py-3 text-sm text-slate-400">-</td>
                           <td className="px-4 py-3 text-sm font-medium text-slate-500">No matching job</td>
-                          <td className="px-4 py-3 text-sm font-bold text-slate-500 text-right">{totals.unattributed}</td>
                           <td className="px-4 py-3 text-sm text-slate-400 text-right">-</td>
-                          <td className="px-4 py-3 text-sm text-slate-400 text-right">{((totals.unattributed / totals.interviews) * 100).toFixed(1)}%</td>
-                          <td className="px-4 py-3 text-right">
-                            <button
-                              type="button"
-                              aria-pressed={filter === UNMATCHED}
-                              onClick={() => setFilter(filter === UNMATCHED ? '' : UNMATCHED)}
-                              className="whitespace-nowrap rounded-md border border-slate-200 px-2.5 py-1 text-xs font-semibold text-indigo-700 hover:bg-indigo-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
-                            >
-                              {filter === UNMATCHED ? 'Show all' : 'Show interviews'}
-                            </button>
+                          <td className="px-4 py-3 text-sm font-bold text-slate-500 text-right tabular-nums">{totals.unattributed}</td>
+                          <td className="px-4 py-3 text-sm text-slate-400 text-right">-</td>
+                          <td className="px-4 py-3 text-sm text-slate-400 text-right tabular-nums">{((totals.unattributed / totals.interviews) * 100).toFixed(1)}%</td>
+                          <td className="px-4 py-3">
+                            <div className="flex justify-end">
+                              <button
+                                type="button"
+                                aria-pressed={filter === UNMATCHED}
+                                onClick={() => setFilter(filter === UNMATCHED ? '' : UNMATCHED)}
+                                className={`${smallButton} text-indigo-700 hover:bg-indigo-50`}
+                              >
+                                {filter === UNMATCHED ? 'Show all' : 'Show interviews'}
+                              </button>
+                            </div>
                           </td>
                         </tr>
                       )}
                     </tbody>
                   </table>
                 </div>
+
+                {leftOps.length > 0 && (
+                  <details className="group mt-4 rounded-lg border border-slate-200">
+                    <summary className="flex cursor-pointer list-none items-center justify-between gap-3 rounded-lg px-4 py-3 text-sm font-semibold text-slate-700 hover:bg-slate-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500">
+                      <span>
+                        Left operators <span className="font-normal text-slate-500">({leftOps.length})</span>
+                      </span>
+                      <svg aria-hidden="true" viewBox="0 0 20 20" className="h-4 w-4 text-slate-500 transition-transform group-open:rotate-180">
+                        <path fill="currentColor" d="M5.3 7.3a1 1 0 0 1 1.4 0L10 10.6l3.3-3.3a1 1 0 1 1 1.4 1.4l-4 4a1 1 0 0 1-1.4 0l-4-4a1 1 0 0 1 0-1.4z" />
+                      </svg>
+                    </summary>
+                    <div className="overflow-x-auto border-t border-slate-200">
+                      <table className="w-full min-w-[56rem] table-fixed">
+                        <OperatorTableHead />
+                        <tbody className="divide-y divide-slate-200">
+                          {leftOps.map((op) => (
+                            <OperatorRow
+                              key={op.key}
+                              op={op}
+                              rank="-"
+                              totalInterviews={totals.interviews}
+                              filter={filter}
+                              setFilter={setFilter}
+                              onLeft={markLeft}
+                              busy={busyKey === op.key}
+                            />
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </details>
+                )}
               </div>
 
               <div className="bg-white rounded-lg shadow-sm border border-slate-200 p-6">
@@ -274,7 +433,7 @@ export default function OperatorInterviews() {
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-200">
-                      {rows.map((r) => (
+                      {rows.slice(0, shown).map((r) => (
                         <tr key={`${r.clientEmail}|${r.company}|${r.firstAt}`} className="hover:bg-slate-50 align-top">
                           <td className="px-4 py-3 text-sm text-slate-900 whitespace-nowrap">
                             {fmtDay(r.firstAt)}
@@ -303,6 +462,18 @@ export default function OperatorInterviews() {
                     </tbody>
                   </table>
                 </div>
+                {rows.length > PAGE && (
+                  <div ref={sentinel} className="mt-4 flex items-center justify-center gap-3 text-sm text-slate-500">
+                    <span>
+                      Showing {Math.min(shown, rows.length)} of {rows.length}
+                    </span>
+                    {hasMore && (
+                      <button type="button" onClick={() => setShown((n) => n + PAGE)} className={`${smallButton} text-indigo-700 hover:bg-indigo-50`}>
+                        Show more
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
             </>
           )}

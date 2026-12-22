@@ -95,7 +95,7 @@ import {
   escapeRegex as escapeNotificationSearch, computeCoverage, ACTIVE_CLIENT_FILTER,
 } from './utils/notificationsLog.js';
 import { createWorkTimeHandler } from './utils/operatorWorkTime.js';
-import { createInterviewHandler } from './utils/interviewPerformance.js';
+import { createInterviewHandler, createLeftHandler } from './utils/interviewPerformance.js';
 import { appliedDatePatterns, performancePipeline } from './utils/operatorPerformance.js';
 import { parseClientMailsQuery, loadClientMailsOverview, relayAutoReject, isClientEmail } from './utils/clientMails.js';
 import { fetchAiResumeOverview, fetchAiResumeConfig, saveAiResumeConfig } from './utils/aiResumeProxy.js';
@@ -7584,6 +7584,8 @@ app.get('/api/operations/work-time', verifyToken, verifyAdmin, createWorkTimeHan
 // range (from their inbox scan) and the operator who applied to each job.
 // Matching rules are in utils/interviewPerformance.js.
 app.get('/api/operations/interview-performance', verifyToken, verifyAdmin, createInterviewHandler(() => mongoose.connection.db));
+// Mark an operator as left (or back), admin only. Body: { key, name, left }.
+app.put('/api/operations/interview-performance/left', verifyToken, verifyAdmin, createLeftHandler(() => mongoose.connection.db));
 
 /**
  * Shared stages: parse IST job timestamp and filter to inclusive [startDate,endDate] in IST.

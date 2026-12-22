@@ -14,9 +14,17 @@
 // "applied by <name>" timeline entry when operatorEmail is the default
 // placeholder. An interview with no matching job is still listed ("No
 // matching job"): usually something the client applied to on their own.
+//
+// Every operator is listed, zero interviews included, with the complete
+// applications they made in the same range (the Applications tab's number),
+// so admins see interviews per application rather than per client. Admins can
+// mark an operator as left; marks live in `leftoperators`, keyed by the same
+// operator key the report uses, so it works for people already removed from
+// `operations` too.
 
 import { OUTCOME_MATCH, outcomeKeyStages, normalizeCompany, normalizeJobTitle } from './mailOutcomes.js';
 import { applierFromTimeline, makeOperatorResolver, isCountedStatus } from './operatorWorkTime.js';
+import { appliedDatePatterns, performancePipeline } from './operatorPerformance.js';
 
 export const MAX_RANGE_DAYS = 92;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -130,19 +138,29 @@ export function companyMatch(employer, companyKey) {
   return short.length >= MIN_PARTIAL_LEN && long.includes(short) ? 'partial' : null;
 }
 
+/**
+ * An operator no longer in `operations` shows up as "sathya@flashfirehq" on
+ * one job and "Sathya" on another. Key both by the part before the @ so they
+ * add up to one person, and keep the email when there is one.
+ */
+function mergeUnknown(person, raw) {
+  if (!person || person.known || person.other) return person;
+  const alias = String(raw || '').toLowerCase().trim().replace(/\s+/g, ' ');
+  const local = alias.split('@')[0];
+  const name = local.replace(/[._-]+/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
+  return { key: `name:${local}`, name, email: alias.includes('@') ? alias : null, known: false, other: false };
+}
+
 /** Who applied to a job: operatorEmail, else the timeline's "applied by" name. */
 export function applierOf(job, resolve) {
   const email = String(job.operatorEmail || '').toLowerCase().trim();
-  if (email && email !== PLACEHOLDER_OPERATOR) return resolve(email);
+  if (email && email !== PLACEHOLDER_OPERATOR) return mergeUnknown(resolve(email), email);
   const name = applierFromTimeline(job.timeline);
-  return name ? resolve(name) : null;
+  return name ? mergeUnknown(resolve(name), name) : null;
 }
 
-/**
- * Match interviews to jobs and roll them up per operator. Pure: the loader
- * does the reads, this does the rest, so it is tested without a database.
- */
-export function buildInterviewReport({ interviews = [], jobs = [], operations = [], clients = [] }) {
+/** Match each interview to the client's job at that company. Newest first. */
+export function matchInterviews({ interviews = [], jobs = [], operations = [], clients = [] }) {
   const resolve = makeOperatorResolver(operations);
   const clientName = new Map(clients.map((c) => [String(c.email || '').toLowerCase(), c.name || '']));
 
@@ -181,18 +199,54 @@ export function buildInterviewReport({ interviews = [], jobs = [], operations = 
     };
   });
   rows.sort((a, b) => new Date(b.firstAt) - new Date(a.firstAt));
+  return rows;
+}
 
-  const byOperator = new Map();
-  for (const r of rows) {
-    if (!r.appliedBy) continue;
-    const op = byOperator.get(r.appliedBy.key) || { ...r.appliedBy, interviews: 0, clients: new Set() };
-    op.interviews++;
-    op.clients.add(r.clientEmail);
-    byOperator.set(r.appliedBy.key, op);
+/** Emails whose complete applications the report needs: every operator, plus appliers no longer in `operations`. */
+export function appliedEmailsFor(rows, operations = []) {
+  const emails = new Set(operations.map((o) => String(o.email || '').toLowerCase().trim()).filter(Boolean));
+  for (const r of rows) if (r.appliedBy?.email) emails.add(r.appliedBy.email);
+  return [...emails];
+}
+
+/**
+ * Roll the matched rows up per operator.
+ * @param {object} p
+ * @param {Record<string, number>} p.applied  email -> complete applications in the range
+ * @param {{ key: string, leftAt: Date }[]} p.leftMarks
+ */
+export function summarizeInterviews({ rows = [], operations = [], applied = {}, leftMarks = [] }) {
+  const resolve = makeOperatorResolver(operations);
+  const people = new Map();
+  const add = (p) => {
+    if (!people.has(p.key)) people.set(p.key, { key: p.key, name: p.name, email: p.email || null, known: !!p.known, interviews: 0 });
+    const op = people.get(p.key);
+    if (!op.email && p.email) op.email = p.email;
+    return op;
+  };
+
+  // Everyone on the team, so an operator with no interviews still shows as 0.
+  // Admin accounts only appear when they applied to something that got one.
+  for (const o of operations) {
+    if (o.role === 'admin' || !o.email) continue;
+    add(resolve(String(o.email).toLowerCase().trim()));
   }
-  const operators = [...byOperator.values()]
-    .map((op) => ({ ...op, clients: op.clients.size }))
-    .sort((a, b) => b.interviews - a.interviews || a.name.localeCompare(b.name));
+  for (const r of rows) if (r.appliedBy) add(r.appliedBy).interviews++;
+
+  const left = new Map(leftMarks.map((m) => [m.key, m.leftAt || null]));
+  const operators = [...people.values()]
+    .map((op) => {
+      const count = op.email && Object.hasOwn(applied, op.email) ? applied[op.email] : op.email ? 0 : null;
+      return {
+        ...op,
+        applied: count,
+        // Interviews per complete application, 0..1. null when the applications are unknown (no email to count by).
+        rate: count ? op.interviews / count : null,
+        left: left.has(op.key),
+        leftAt: left.get(op.key) || null,
+      };
+    })
+    .sort((a, b) => b.interviews - a.interviews || (b.rate ?? -1) - (a.rate ?? -1) || (b.applied ?? -1) - (a.applied ?? -1) || a.name.localeCompare(b.name));
 
   const matched = rows.filter((r) => r.appliedBy).length;
   return {
@@ -201,24 +255,95 @@ export function buildInterviewReport({ interviews = [], jobs = [], operations = 
       clients: new Set(rows.map((r) => r.clientEmail)).size,
       attributed: matched,
       unattributed: rows.length - matched,
+      applied: operators.reduce((sum, o) => sum + (o.applied || 0), 0),
     },
     operators,
     rows,
   };
 }
 
+/** Pure end to end: match, then summarize. The loader does the reads. */
+export function buildInterviewReport({ interviews = [], jobs = [], operations = [], clients = [], applied = {}, leftMarks = [] }) {
+  const rows = matchInterviews({ interviews, jobs, operations, clients });
+  return summarizeInterviews({ rows, operations, applied, leftMarks });
+}
+
+/** Complete applications per operator email for IST days from..to (the Applications tab's count). */
+export async function loadAppliedCounts(db, emails, { from, to }) {
+  if (!emails.length) return {};
+  // Noon UTC keeps getDate() on the same calendar day in any server time zone.
+  const datePatterns = appliedDatePatterns(new Date(`${from}T12:00:00Z`), new Date(`${to}T12:00:00Z`));
+  const out = await db.collection('jobdbs').aggregate(performancePipeline({ operatorEmails: emails, datePatterns }), { allowDiskUse: true }).toArray();
+  const applied = {};
+  for (const r of out) {
+    const email = String(r.operatorEmail || '').toLowerCase();
+    applied[email] = (applied[email] || 0) + (r.completedCount || 0);
+  }
+  return applied;
+}
+
 /** @param {import('mongodb').Db} db */
 export async function loadInterviewReport(db, { from, to, start, end }) {
   const interviews = await db.collection('maildigests').aggregate(interviewMailsPipeline({ start, end })).toArray();
   const clientEmails = [...new Set(interviews.map((i) => i.clientEmail).filter(Boolean))];
-  const [jobs, operations, clients] = await Promise.all([
+  const [jobs, operations, clients, leftMarks] = await Promise.all([
     clientEmails.length ? db.collection('jobdbs').aggregate(clientJobsPipeline(clientEmails)).toArray() : [],
-    db.collection('operations').find({}, { projection: { _id: 0, email: 1, name: 1 } }).toArray(),
+    db.collection('operations').find({}, { projection: { _id: 0, email: 1, name: 1, role: 1 } }).toArray(),
     clientEmails.length
       ? db.collection('dashboardtrackings').find({ email: { $in: clientEmails } }, { projection: { _id: 0, email: 1, name: 1 } }).toArray()
       : [],
+    db.collection(LEFT_COLLECTION).find({}, { projection: { _id: 0, key: 1, leftAt: 1 } }).toArray(),
   ]);
-  return { success: true, from, to, ...buildInterviewReport({ interviews, jobs, operations, clients }) };
+  const rows = matchInterviews({ interviews, jobs, operations, clients });
+  const applied = await loadAppliedCounts(db, appliedEmailsFor(rows, operations), { from, to });
+  return { success: true, from, to, ...summarizeInterviews({ rows, operations, applied, leftMarks }) };
+}
+
+// ------------------------------------------------------------ left marks ---
+
+export const LEFT_COLLECTION = 'leftoperators';
+// The report's operator keys: an email, or "name:<name>" for someone not in operations.
+const OPERATOR_KEY = /^(name:)?[a-z0-9][a-z0-9._%+@ -]{0,119}$/;
+
+/** Validate { key, name, left } for PUT /api/operations/interview-performance/left. */
+export function parseLeftBody(body = {}) {
+  const key = String(body.key || '').toLowerCase().trim();
+  if (!OPERATOR_KEY.test(key)) return { error: 'key must be an operator key from the report' };
+  if (typeof body.left !== 'boolean') return { error: 'left must be true or false' };
+  const name = String(body.name || '').trim().slice(0, 120);
+  return { key, name, left: body.left };
+}
+
+/** Mark (left: true) or unmark an operator as having left. Idempotent. */
+export async function setOperatorLeft(db, { key, name, left }, by, now = new Date()) {
+  const col = db.collection(LEFT_COLLECTION);
+  if (!left) {
+    await col.deleteOne({ key });
+    return { key, left: false, leftAt: null };
+  }
+  await col.createIndex({ key: 1 }, { unique: true });
+  // $setOnInsert keeps the first date if two admins mark the same person.
+  await col.updateOne(
+    { key },
+    { $setOnInsert: { key, leftAt: now }, $set: { name, markedBy: by || null, updatedAt: now } },
+    { upsert: true },
+  );
+  const doc = await col.findOne({ key }, { projection: { _id: 0, leftAt: 1 } });
+  return { key, left: true, leftAt: doc?.leftAt || now };
+}
+
+export function createLeftHandler(getDb) {
+  return async (req, res) => {
+    const parsed = parseLeftBody(req.body);
+    if (parsed.error) return res.status(400).json({ success: false, error: parsed.error });
+    try {
+      const result = await setOperatorLeft(getDb(), parsed, req.user?.email);
+      return res.json({ success: true, ...result });
+    } catch (error) {
+      console.error('Error marking operator left:', error);
+      return res.status(500).json({ success: false, error: 'Could not update the operator' });
+    }
+  };
 }
 
 export function createInterviewHandler(getDb) {
