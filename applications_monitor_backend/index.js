@@ -7526,16 +7526,21 @@ const getOperationsPerformanceReport = async (req, res) => {
         startDate,
         endDate,
         totalApplied: 0,
+        totalIncomplete: 0,
         operators: [],
-        performanceMap: {}
+        performanceMap: {},
+        incompleteMap: {}
       });
     }
 
     // Only complete applications count; see utils/operatorPerformance.js.
     const results = await JobModel.aggregate(performancePipeline({ operatorEmails, datePatterns })).allowDiskUse(true);
     const performanceMap = {};
+    const incompleteMap = {};
     results.forEach(r => {
-      performanceMap[(r.operatorEmail || '').toLowerCase()] = r.completedCount || 0;
+      const key = (r.operatorEmail || '').toLowerCase();
+      performanceMap[key] = r.completedCount || 0;
+      incompleteMap[key] = r.incompleteCount || 0;
     });
 
     const performanceData = allOperations.map(op => {
@@ -7543,19 +7548,23 @@ const getOperationsPerformanceReport = async (req, res) => {
       return {
         email: op.email,
         name: op.name || op.email.split('@')[0],
-        appliedCount: performanceMap[emailLower] || 0
+        appliedCount: performanceMap[emailLower] || 0,
+        incompleteCount: incompleteMap[emailLower] || 0
       };
     }).sort((a, b) => b.appliedCount - a.appliedCount);
 
     const totalApplied = performanceData.reduce((sum, op) => sum + op.appliedCount, 0);
+    const totalIncomplete = performanceData.reduce((sum, op) => sum + op.incompleteCount, 0);
 
     res.status(200).json({
       success: true,
       startDate,
       endDate,
       totalApplied,
+      totalIncomplete,
       operators: performanceData,
-      performanceMap
+      performanceMap,
+      incompleteMap
     });
   } catch (error) {
     console.error('Error in getOperationsPerformanceReport:', error);

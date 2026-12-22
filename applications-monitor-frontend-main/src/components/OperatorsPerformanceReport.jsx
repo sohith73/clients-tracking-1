@@ -52,6 +52,8 @@ export default function OperatorsPerformanceReport() {
   const [operationsPerformance, setOperationsPerformance] = useState({});
   const [loading, setLoading] = useState(false);
   const [totalApplied, setTotalApplied] = useState(0);
+  const [incompleteMap, setIncompleteMap] = useState({});
+  const [totalIncomplete, setTotalIncomplete] = useState(0);
   const [incentiveStructureExpanded, setIncentiveStructureExpanded] = useState(false);
 
   useEffect(() => {
@@ -88,17 +90,23 @@ export default function OperatorsPerformanceReport() {
         setReportOperations(Array.isArray(data.operators) ? data.operators : null);
         setOperationsPerformance(data.performanceMap || {});
         setTotalApplied(data.totalApplied || 0);
+        setIncompleteMap(data.incompleteMap || {});
+        setTotalIncomplete(data.totalIncomplete || 0);
       } else {
         console.error('Error fetching performance report');
         setReportOperations(null);
         setOperationsPerformance({});
         setTotalApplied(0);
+        setIncompleteMap({});
+        setTotalIncomplete(0);
       }
     } catch (error) {
       console.error('Error fetching performance report:', error);
       setReportOperations(null);
       setOperationsPerformance({});
       setTotalApplied(0);
+      setIncompleteMap({});
+      setTotalIncomplete(0);
     } finally {
       setLoading(false);
     }
@@ -127,11 +135,12 @@ export default function OperatorsPerformanceReport() {
         const emailKey = op.email?.toLowerCase();
         return {
           ...op,
-          applications: operationsPerformance[emailKey] || 0
+          applications: operationsPerformance[emailKey] || 0,
+          incomplete: incompleteMap[emailKey] || 0
         };
       })
       .sort((a, b) => b.applications - a.applications);
-  }, [visibleOperations, operationsPerformance]);
+  }, [visibleOperations, operationsPerformance, incompleteMap]);
 
   // Rupees paid on top of the stipend, summed over the operators in this view.
   const totalIncentive = useMemo(
@@ -349,6 +358,7 @@ export default function OperatorsPerformanceReport() {
                     <AnimatedCounter value={totalApplied} loading={loading} />
                   </div>
                   <div className="text-xs text-blue-600 mt-1">Complete applications in selected date range</div>
+                  <div className={`text-xs font-semibold mt-1 ${totalIncomplete > 0 ? 'text-red-600' : 'text-blue-600'}`}>{totalIncomplete > 0 ? '−' : ''}{totalIncomplete.toLocaleString()} incomplete (subtracted)</div>
                 </div>
 
                 <div className="bg-gradient-to-br from-green-50 to-green-100 rounded-xl p-6 border border-green-200">
@@ -459,6 +469,9 @@ export default function OperatorsPerformanceReport() {
                               </td>
                               <td className="px-4 py-3 text-sm font-bold text-slate-900 text-right">
                                 {operator.applications.toLocaleString()}
+                                <div className={`text-[11px] font-medium whitespace-nowrap ${operator.incomplete > 0 ? 'text-red-500' : 'text-slate-400'}`}>
+                                  {operator.incomplete > 0 ? '−' : ''}{operator.incomplete.toLocaleString()} incomplete
+                                </div>
                               </td>
                               <td className="px-4 py-3">
                                 <div className={`inline-flex items-center whitespace-nowrap px-3 py-1 rounded-full text-xs font-semibold bg-gradient-to-r ${tierInfo.bgColor || 'from-slate-100 to-slate-200'} border ${tierInfo.borderColor || 'border-slate-300'} ${tierInfo.textColor || 'text-slate-700'}`}>

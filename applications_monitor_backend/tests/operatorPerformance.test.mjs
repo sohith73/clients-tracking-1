@@ -38,7 +38,7 @@ test('appliedDatePatterns: one pattern per day, padded or not, no bleed into the
   assert.ok(!patterns[0].test('1/12/20261'));
 });
 
-test('only downloaded jobs in a counted status count; incomplete ones are left out', async () => {
+test('complete and incomplete are counted separately; saved cards are neither', async () => {
   await jobs.deleteMany({});
   await jobs.insertMany([
     // asha: 3 complete, 2 incomplete, 1 saved (never counts)
@@ -64,6 +64,7 @@ test('only downloaded jobs in a counted status count; incomplete ones are left o
     )
     .toArray();
 
-  const byEmail = Object.fromEntries(rows.map((r) => [r.operatorEmail, r.completedCount]));
-  assert.deepEqual(byEmail, { 'asha@flashfirehq': 3, 'ravi@flashfirehq': 0 });
+  const byEmail = Object.fromEntries(rows.map((r) => [r.operatorEmail, [r.completedCount, r.incompleteCount]]));
+  // [complete, incomplete]; the saved card is neither.
+  assert.deepEqual(byEmail, { 'asha@flashfirehq': [3, 2], 'ravi@flashfirehq': [0, 1] });
 });
