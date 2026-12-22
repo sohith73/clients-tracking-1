@@ -3,6 +3,7 @@ import { useNavigate, useSearchParams } from 'react-router-dom';
 import { TopPerformersBarChart, MonthlyLeaderboard, TeamPerformanceSummary } from './OperationsCharts';
 import { AnimatedCounter } from './AnimatedCounter';
 import OperatorWorkTime from './OperatorWorkTime';
+import OperatorInterviews from './OperatorInterviews';
 import {
   INCENTIVE_TIERS,
   formatIncentiveTierRange,
@@ -19,8 +20,9 @@ const getAuthHeaders = () => {
   return token ? { Authorization: `Bearer ${token}` } : {};
 };
 
-// Work time reads every operator's apply times, so its API is admin only and
-// so is the tab. Everyone else sees the Applications view exactly as before.
+// Work time and Interviews read every operator's applies and every client's
+// interview mails, so their APIs are admin only and so are the tabs. Everyone
+// else sees the Applications view exactly as before.
 function isAdminUser() {
   try {
     return JSON.parse(localStorage.getItem('user') || '{}').role === 'admin';
@@ -32,13 +34,16 @@ function isAdminUser() {
 const VIEWS = [
   { key: 'applications', label: 'Applications' },
   { key: 'work-time', label: 'Work time' },
+  { key: 'interviews', label: 'Interviews' },
 ];
+const ADMIN_VIEWS = new Set(['work-time', 'interviews']);
 
 export default function OperatorsPerformanceReport() {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const isAdmin = isAdminUser();
-  const view = isAdmin && searchParams.get('view') === 'work-time' ? 'work-time' : 'applications';
+  const requestedView = searchParams.get('view');
+  const view = isAdmin && ADMIN_VIEWS.has(requestedView) ? requestedView : 'applications';
   const setView = (key) => {
     const next = new URLSearchParams(searchParams);
     if (key === 'applications') next.delete('view');
@@ -194,7 +199,9 @@ export default function OperatorsPerformanceReport() {
               <p className="text-slate-600">
                 {view === 'work-time'
                   ? 'How long each operator worked, from the times they marked jobs applied'
-                  : 'Shows jobs applied within selected date range'}
+                  : view === 'interviews'
+                    ? 'Interviews clients got, and the operator who applied to each job'
+                    : 'Shows jobs applied within selected date range'}
               </p>
             </div>
             <button
@@ -338,6 +345,7 @@ export default function OperatorsPerformanceReport() {
         </div>
 
         {view === 'work-time' && <OperatorWorkTime />}
+        {view === 'interviews' && <OperatorInterviews />}
 
         {view === 'applications' && loading && (
           <div className="bg-white rounded-lg shadow-sm border border-slate-200 p-6 mb-6">
@@ -358,7 +366,10 @@ export default function OperatorsPerformanceReport() {
                     <AnimatedCounter value={totalApplied} loading={loading} />
                   </div>
                   <div className="text-xs text-blue-600 mt-1">Complete applications in selected date range</div>
-                  <div className={`text-xs font-semibold mt-1 ${totalIncomplete > 0 ? 'text-red-600' : 'text-blue-600'}`}>{totalIncomplete > 0 ? '−' : ''}{totalIncomplete.toLocaleString()} incomplete (subtracted)</div>
+                  <div className="text-xs font-semibold mt-1 text-blue-700">
+                    {(totalApplied + totalIncomplete).toLocaleString()} total{' '}
+                    <span className={totalIncomplete > 0 ? 'text-red-600' : 'text-blue-600'}>− {totalIncomplete.toLocaleString()} incomplete</span>
+                  </div>
                 </div>
 
                 <div className="bg-gradient-to-br from-green-50 to-green-100 rounded-xl p-6 border border-green-200">
@@ -469,8 +480,11 @@ export default function OperatorsPerformanceReport() {
                               </td>
                               <td className="px-4 py-3 text-sm font-bold text-slate-900 text-right">
                                 {operator.applications.toLocaleString()}
-                                <div className={`text-[11px] font-medium whitespace-nowrap ${operator.incomplete > 0 ? 'text-red-500' : 'text-slate-400'}`}>
-                                  {operator.incomplete > 0 ? '−' : ''}{operator.incomplete.toLocaleString()} incomplete
+                                <div className="text-[11px] font-medium whitespace-nowrap text-slate-500">
+                                  {(operator.applications + operator.incomplete).toLocaleString()} total{' '}
+                                  <span className={operator.incomplete > 0 ? 'text-red-500' : 'text-slate-400'}>
+                                    − {operator.incomplete.toLocaleString()} incomplete
+                                  </span>
                                 </div>
                               </td>
                               <td className="px-4 py-3">

@@ -95,6 +95,7 @@ import {
   escapeRegex as escapeNotificationSearch, computeCoverage, ACTIVE_CLIENT_FILTER,
 } from './utils/notificationsLog.js';
 import { createWorkTimeHandler } from './utils/operatorWorkTime.js';
+import { createInterviewHandler } from './utils/interviewPerformance.js';
 import { appliedDatePatterns, performancePipeline } from './utils/operatorPerformance.js';
 import { parseClientMailsQuery, loadClientMailsOverview, relayAutoReject, isClientEmail } from './utils/clientMails.js';
 import { fetchAiResumeOverview, fetchAiResumeConfig, saveAiResumeConfig } from './utils/aiResumeProxy.js';
@@ -7578,6 +7579,11 @@ app.get('/api/operations/performance-report', optionalVerifyToken, getOperations
 // sessions and breaks for a work day, built from apply timestamps. One read of
 // a few small fields per apply; the session maths is in utils/operatorWorkTime.js.
 app.get('/api/operations/work-time', verifyToken, verifyAdmin, createWorkTimeHandler(() => mongoose.connection.db));
+
+// Operators Performance > Interviews (admin only): interviews clients got in a
+// range (from their inbox scan) and the operator who applied to each job.
+// Matching rules are in utils/interviewPerformance.js.
+app.get('/api/operations/interview-performance', verifyToken, verifyAdmin, createInterviewHandler(() => mongoose.connection.db));
 
 /**
  * Shared stages: parse IST job timestamp and filter to inclusive [startDate,endDate] in IST.
