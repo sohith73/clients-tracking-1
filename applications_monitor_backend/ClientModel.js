@@ -168,7 +168,7 @@ export const ClientSchema = new mongoose.Schema({
   },
   modeOfPayment: {
     type: String,
-    enum: ["paypal", "wire_transfer", "inr"],
+    enum: ["paypal", "wire_transfer", "inr", "stripe"],
     required: true,
     default: "paypal"
   },
