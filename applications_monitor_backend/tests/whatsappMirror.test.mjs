@@ -37,7 +37,7 @@ after(async () => {
   if (mongo) await mongo.stop();
 });
 beforeEach(async () => {
-  await Promise.all(['wa_auth', 'wa_auth_keys', 'wa_locks', 'wa_mirrored', 'wa_groups'].map((c) => db.collection(c).deleteMany({})));
+  await Promise.all(['wa_auth', 'wa_auth_keys', 'wa_locks', 'wa_mirrored', 'wa_groups', 'wa_meta'].map((c) => db.collection(c).deleteMany({})));
 });
 
 test('secret must be at least 32 characters', () => {
@@ -619,4 +619,75 @@ test('missing members are reported, retried later, and a Discord failure never d
   assert.equal(discord.calls.grants.at(-1).ids.includes(SONALI), true);
   assert.match(group.lastError, /reply ping: Missing Access/);
   assert.equal(discord.calls.posts.length, 2); // both WhatsApp messages still mirrored
+});
+
+// ── Client messages only: team detected by group membership ──
+
+const { createTeamDetector, detectTeam } = await import('../whatsappMirror/team.js');
+
+const P = (n, extra = {}) => ({ id: `${n}@s.whatsapp.net`, ...extra });
+const GROUPS = {
+  'g1@g.us': { participants: [P('911000000001'), P('912000000002', { lid: '55500002@lid' }), P('919000000001')] },
+  'g2@g.us': { participants: [P('911000000001'), P('912000000002'), P('919000000002')] },
+  'g3@g.us': { participants: [P('911000000001'), { id: '55500002@lid', phoneNumber: '912000000002@s.whatsapp.net' }, P('919000000003')] },
+  'g4@g.us': { participants: [P('911000000001'), P('919000000004'), P('919000000004')] },
+};
+
+test('team = in at least N groups, counted once per group, phone and LID both kept', () => {
+  const { ids, counts } = detectTeam(GROUPS, 3);
+  assert.deepEqual([...ids].sort(), ['55500002', '911000000001', '912000000002']);
+  assert.equal(counts.get('919000000004'), 1); // listed twice in one group, still one group
+  assert.equal(detectTeam(GROUPS, 5).ids.size, 0);
+});
+
+test('detector: company number, manual numbers and detected team; refresh is cached and failures keep the last list', async () => {
+  let clock = NOW;
+  let calls = 0;
+  let fail = false;
+  const fetchGroups = async () => { calls++; if (fail) throw new Error('timed out'); return GROUPS; };
+  const t = createTeamDetector({ db, minGroups: 3, manualNumbers: ['+91 98765 43210'], now: () => clock, logger: quiet });
+  const from = (participant, extra = {}) => ({ key: { participant, ...extra } });
+  assert.equal(await t.isTeam(from('', { fromMe: true }), fetchGroups), true);
+  assert.equal(await t.isTeam(from('919876543210@s.whatsapp.net'), fetchGroups), true);
+  assert.equal(calls, 0); // decided without asking WhatsApp
+  assert.equal(await t.isTeam(from('911000000001:3@s.whatsapp.net'), fetchGroups), true);
+  assert.equal(await t.isTeam(from('55500002@lid'), fetchGroups), true);
+  assert.equal(await t.isTeam(from('919000000001@s.whatsapp.net'), fetchGroups), false);
+  assert.equal(calls, 1);
+  const meta = await db.collection('wa_meta').findOne({ _id: 'team' });
+  assert.equal(meta.groups, 4);
+  assert.equal(meta.members[0].groups, 4);
+
+  clock += 31 * 60_000;
+  fail = true;
+  assert.equal(await t.isTeam(from('911000000001@s.whatsapp.net'), fetchGroups), true); // last list kept
+  assert.equal(calls, 2);
+  await t.isTeam(from('919000000001@s.whatsapp.net'), fetchGroups);
+  assert.equal(calls, 2); // no retry storm right after a failure
+});
+
+test('team messages are hidden from Discord but still mark the client as answered', async () => {
+  const { deps, discord } = taggingSetup();
+  deps.team = createTeamDetector({ db, minGroups: 3, now: () => NOW, logger: quiet });
+  deps.sock.fetchAllGroups = async () => GROUPS;
+  const jid = '5004@g.us';
+  const teammate = { participant: '911000000001@s.whatsapp.net' };
+
+  // A team message first creates nothing.
+  await run(deps, [msg({ conversation: 'Hi, welcome to Flashfire' }, { jid, pushName: 'Ops', key: teammate })]);
+  assert.equal(discord.calls.channels.length, 0);
+  assert.equal((await db.collection('wa_mirrored').findOne({ chatJid: jid })).reason, 'team');
+
+  await run(deps, [msg({ conversation: 'when will you apply?' }, { jid, key: { participant: '919000000001@s.whatsapp.net' } })]);
+  assert.equal(discord.calls.posts.length, 1);
+  assert.equal(discord.calls.posts[0].content, 'when will you apply?');
+  assert.ok((await db.collection('wa_groups').findOne({ jid })).awaitingReplySince);
+
+  await run(deps, [
+    msg({ conversation: 'today' }, { jid, key: teammate }),
+    msg({ conversation: 'from the company number' }, { jid, fromMe: true }),
+  ]);
+  assert.equal(discord.calls.posts.length, 1);
+  assert.equal((await db.collection('wa_groups').findOne({ jid })).awaitingReplySince, null);
+  assert.equal((await db.collection('wa_groups').findOne({ jid })).messages, 1);
 });

@@ -225,10 +225,10 @@ export function createNotifier({ db, discord, logger = console, now = () => Date
    * Called after a message was mirrored. A team message marks the group answered;
    * a client message tags the manager and the reply pings, at most once per cooldown.
    */
-  async function onMessage(msg, groupDoc, discordMessageId) {
+  async function onMessage(msg, groupDoc, discordMessageId, { team = false } = {}) {
     if (!groupDoc?.discordChannelId) return;
     const at = now();
-    if (isTeam(msg)) {
+    if (team || isTeam(msg)) {
       if (groupDoc.awaitingReplySince) await groups().updateOne({ jid: groupDoc.jid }, { $set: { awaitingReplySince: null } });
       return;
     }

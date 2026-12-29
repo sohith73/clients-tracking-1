@@ -70,6 +70,15 @@ export function createWhatsappRouter({ getSession, getDb, getGuildId, logger = c
     res.json({ success: true, groups: groups.map(view) });
   });
 
+  /** Who counts as team (their messages are not mirrored), from the last detection run. */
+  router.get('/team', async (req, res) => {
+    const doc = await getDb().collection('wa_meta').findOne({ _id: 'team' });
+    res.json({
+      success: true,
+      team: { members: doc?.members || [], minGroups: doc?.minGroups ?? null, groups: doc?.groups ?? 0, refreshedAt: doc?.refreshedAt || null },
+    });
+  });
+
   router.patch('/groups/:jid', async (req, res) => {
     const { jid } = req.params;
     const enabled = req.body?.enabled;

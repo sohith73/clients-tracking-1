@@ -28,12 +28,23 @@ Code lives in `applications_monitor_backend/whatsappMirror/`.
 | `DISCORD_WHATSAPP_REPLY_PINGS` | no | Tagged when a client writes, next to the manager. Default `pranjal_2001`. |
 | `DISCORD_WHATSAPP_MANAGERS` | no | Dashboard manager name to Discord username. Default `sonali:sonali16,subhangi:subhangisharma0966`. |
 | `DISCORD_WHATSAPP_PING_COOLDOWN_MIN` | no | Minutes before an unanswered client is pinged again. Default 30. |
-| `WHATSAPP_TEAM_NUMBERS` | no | Team WhatsApp numbers whose messages count as a reply. The company number always counts. |
+| `WHATSAPP_TEAM_NUMBERS` | no | Team WhatsApp numbers: never mirrored, and their messages count as a reply. The company number always counts. |
+| `WHATSAPP_CLIENT_ONLY` | no | Default `true`: only client messages are mirrored. `false` mirrors everyone. |
+| `WHATSAPP_TEAM_MIN_GROUPS` | no | Someone in at least this many groups counts as team. Default 3, minimum 2. |
 
 Without `DISCORD_WHATSAPP_ROLE_ID` only server administrators can see the channels.
 Without `DISCORD_APPLICATION_ID` the bot needs the Administrator permission, because the channels are hidden from everyone else.
 If you change `WHATSAPP_AUTH_SECRET`, log out and link the number again.
 Webhook tokens sealed with the old secret also become unreadable, so clear `webhookId` and `webhookToken` in `wa_groups`.
+
+## Client messages only
+Each client sits in their own group, while the team sits in many.
+Every 30 minutes the mirror asks WhatsApp for all of the company number's groups and their participants.
+Anyone in at least `WHATSAPP_TEAM_MIN_GROUPS` groups (default 3) counts as team, together with the company number and `WHATSAPP_TEAM_NUMBERS`.
+Team messages are not posted to Discord; they are stored in `wa_mirrored` as `skipped` with reason `team`, and still mark the group as answered.
+A client quoting a team message still shows the "replying to" line, so the context is kept.
+`GET /api/whatsapp/team` lists who currently counts as team and in how many groups.
+If a teammate is in fewer groups than the threshold, add their number to `WHATSAPP_TEAM_NUMBERS`.
 
 ## Who gets tagged
 When a group gets its channel, the watchers and the client's dashboard manager get access to it and are tagged once in an intro message.

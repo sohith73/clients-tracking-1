@@ -11,6 +11,7 @@ import {
 } from './notify.js';
 import { createMirrorState, ensureMirrorIndexes, handleGroupsUpdate, handleUpsert } from './mirror.js';
 import { createWhatsappRouter } from './routes.js';
+import { DEFAULT_MIN_GROUPS, createTeamDetector } from './team.js';
 import { createSecretBox } from './secretBox.js';
 import { createSession } from './session.js';
 
@@ -64,6 +65,15 @@ function getSession() {
         },
       })
     : null;
+  const minGroups = Number(process.env.WHATSAPP_TEAM_MIN_GROUPS);
+  // Mirrors client messages only, unless WHATSAPP_CLIENT_ONLY=false.
+  const team = process.env.WHATSAPP_CLIENT_ONLY === 'false'
+    ? null
+    : createTeamDetector({
+        db: getDb(),
+        minGroups: Number.isInteger(minGroups) && minGroups >= 2 ? minGroups : DEFAULT_MIN_GROUPS,
+        manualNumbers: parseNumbers(process.env.WHATSAPP_TEAM_NUMBERS),
+      });
 
   session = createSession({
     enabled,
@@ -89,12 +99,14 @@ function getSession() {
         state,
         config,
         notifier,
+        team,
         me,
         connectedAt: since,
         now: () => Date.now(),
         logger: console,
         sock: {
           groupMetadata: (jid) => sock.groupMetadata(jid),
+          fetchAllGroups: () => sock.groupFetchAllParticipating(),
           downloadMedia: (msg) => downloadMediaMessage(msg, 'buffer', {}, { logger, reuploadRequest: sock.updateMediaMessage }),
         },
       };
