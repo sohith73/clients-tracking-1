@@ -24,11 +24,30 @@ Code lives in `applications_monitor_backend/whatsappMirror/`.
 | `DISCORD_APPLICATION_ID` | strongly advised | Gives the bot itself access to the private channels it creates. |
 | `DISCORD_WHATSAPP_CATEGORY_NAME` | no | Category name, default `WhatsApp`. |
 | `DISCORD_WHATSAPP_ROLE_ID` | no | Role that can read the mirrored channels. |
+| `DISCORD_WHATSAPP_WATCHERS` | no | Discord usernames or user IDs added to every channel. Default `sohith73,ajrocks5711,adit89917,pranjal_2001,pranav_112299`. |
+| `DISCORD_WHATSAPP_REPLY_PINGS` | no | Tagged when a client writes, next to the manager. Default `pranjal_2001`. |
+| `DISCORD_WHATSAPP_MANAGERS` | no | Dashboard manager name to Discord username. Default `sonali:sonali16,subhangi:subhangisharma0966`. |
+| `DISCORD_WHATSAPP_PING_COOLDOWN_MIN` | no | Minutes before an unanswered client is pinged again. Default 30. |
+| `WHATSAPP_TEAM_NUMBERS` | no | Team WhatsApp numbers whose messages count as a reply. The company number always counts. |
 
 Without `DISCORD_WHATSAPP_ROLE_ID` only server administrators can see the channels.
 Without `DISCORD_APPLICATION_ID` the bot needs the Administrator permission, because the channels are hidden from everyone else.
 If you change `WHATSAPP_AUTH_SECRET`, log out and link the number again.
 Webhook tokens sealed with the old secret also become unreadable, so clear `webhookId` and `webhookToken` in `wa_groups`.
+
+## Who gets tagged
+When a group gets its channel, the watchers and the client's dashboard manager get access to it and are tagged once in an intro message.
+The client is found by matching the group name to a client's full name in `users` (for example "Flashfire x Asha Rao").
+If two clients match, or none, the intro says so and only the watchers are added.
+The client's `dashboardManager` is mapped to a Discord username through `DISCORD_WHATSAPP_MANAGERS`.
+
+When a client writes, the bot tags the dashboard manager and Pranjal with "please reply to this client on WhatsApp" and a link to the message.
+More client messages in the same burst do not ping again.
+A message from the company number or a `WHATSAPP_TEAM_NUMBERS` number marks the group answered.
+If nobody answers, the ping repeats after the cooldown.
+
+Usernames are resolved from the guild member list, so the Server Members Intent must be on for the bot (the onboarding bot already needs it).
+Anyone not in the server is listed in `accessMissing` on `GET /api/whatsapp/groups` and retried every 30 minutes.
 
 ## Discord bot permissions
 The bot needs View Channels, Send Messages, Read Message History, Manage Channels, Manage Webhooks and Manage Roles (for the permission overwrites).

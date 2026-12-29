@@ -5,6 +5,10 @@ import pino from 'pino';
 import { createDiscordApi } from '../discordBot/discordApi.js';
 import { createAuthStore } from './authStore.js';
 import { createLock } from './lock.js';
+import {
+  DEFAULT_MANAGERS, DEFAULT_PING_COOLDOWN_MS, DEFAULT_REPLY_PINGS, DEFAULT_WATCHERS,
+  createNotifier, parseHandles, parseManagerMap, parseNumbers,
+} from './notify.js';
 import { createMirrorState, ensureMirrorIndexes, handleGroupsUpdate, handleUpsert } from './mirror.js';
 import { createWhatsappRouter } from './routes.js';
 import { createSecretBox } from './secretBox.js';
@@ -45,6 +49,21 @@ function getSession() {
     botUserId: String(process.env.DISCORD_APPLICATION_ID || '').trim(),
     maxAttachmentBytes: Math.max(1, Number(process.env.DISCORD_WHATSAPP_MAX_UPLOAD_MB) || 10) * 1024 * 1024,
   };
+  const pingMinutes = Number(process.env.DISCORD_WHATSAPP_PING_COOLDOWN_MIN);
+  const notifier = discord
+    ? createNotifier({
+        db: getDb(),
+        discord,
+        config: {
+          guildId: config.guildId,
+          watchers: parseHandles(process.env.DISCORD_WHATSAPP_WATCHERS, DEFAULT_WATCHERS),
+          replyPings: parseHandles(process.env.DISCORD_WHATSAPP_REPLY_PINGS, DEFAULT_REPLY_PINGS),
+          managers: parseManagerMap(process.env.DISCORD_WHATSAPP_MANAGERS, DEFAULT_MANAGERS),
+          teamNumbers: parseNumbers(process.env.WHATSAPP_TEAM_NUMBERS),
+          pingCooldownMs: pingMinutes > 0 ? pingMinutes * 60_000 : DEFAULT_PING_COOLDOWN_MS,
+        },
+      })
+    : null;
 
   session = createSession({
     enabled,
@@ -69,6 +88,7 @@ function getSession() {
         box,
         state,
         config,
+        notifier,
         me,
         connectedAt: since,
         now: () => Date.now(),

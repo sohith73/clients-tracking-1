@@ -35,6 +35,10 @@ export function createWhatsappRouter({ getSession, getDb, getGuildId, logger = c
     messages: g.messages || 0,
     lastMessageAt: g.lastMessageAt || null,
     lastError: g.lastError || null,
+    clientName: g.clientName || null,
+    dashboardManager: g.dashboardManager || null,
+    awaitingReplySince: g.awaitingReplySince || null,
+    accessMissing: g.accessMissing || [],
   });
 
   router.get('/status', async (req, res) => res.json(await status()));
