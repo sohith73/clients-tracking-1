@@ -305,7 +305,6 @@ async function mirrorOne(msg, parsed, deps) {
       await mirrored.updateOne(key, { $set: { status: 'skipped' } });
       return;
     }
-    const channelGroup = await ensureChannel(jid, deps);
     const notify = async (label, fn) => {
       if (!deps.notifier) return;
       try {
@@ -316,6 +315,13 @@ async function mirrorOne(msg, parsed, deps) {
         await groups.updateOne({ jid }, { $set: { lastError: `${label}: ${safeError(err)}` } });
       }
     };
+    // Only client messages go to Discord. A team message still counts as the reply.
+    if (deps.team && (await deps.team.isTeam(msg, deps.sock.fetchAllGroups))) {
+      await mirrored.updateOne(key, { $set: { status: 'skipped', reason: 'team' } });
+      await notify('reply ping', async (n) => n.onMessage(msg, await groups.findOne({ jid }), null, { team: true }));
+      return;
+    }
+    const channelGroup = await ensureChannel(jid, deps);
     await notify('channel access', (n) => n.ensureAccess(channelGroup));
 
     const attachment = parsed.media ? await loadAttachment(msg, parsed.media, deps) : {};
@@ -357,7 +363,8 @@ async function mirrorOne(msg, parsed, deps) {
  * @param {{db: object, discord: object, box: object, state: ReturnType<typeof createMirrorState>,
  *   sock: {groupMetadata: Function, downloadMedia: Function}, config: {guildId: string, categoryName: string, roleId?: string, botUserId?: string},
  *   me?: {id?: string, name?: string}, now: () => number, connectedAt: number|Date, logger: Console,
- *   notifier?: ReturnType<typeof import('./notify.js').createNotifier>}} deps
+ *   notifier?: ReturnType<typeof import('./notify.js').createNotifier>,
+ *   team?: ReturnType<typeof import('./team.js').createTeamDetector>}} deps
  */
 export async function handleUpsert({ messages, type }, deps) {
   if (type !== 'notify' && type !== 'append') return;
