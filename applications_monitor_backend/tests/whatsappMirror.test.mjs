@@ -1,0 +1,502 @@
+import { test, before, after, beforeEach } from 'node:test';
+import assert from 'node:assert/strict';
+import express from 'express';
+import jwt from 'jsonwebtoken';
+import mongoose from 'mongoose';
+import { EventEmitter } from 'node:events';
+import { MongoMemoryServer } from 'mongodb-memory-server';
+import { UserModel } from '../UserModel.js';
+import { DiscordApiError } from '../discordBot/discordApi.js';
+import { createAuthStore } from '../whatsappMirror/authStore.js';
+import { createLock } from '../whatsappMirror/lock.js';
+import {
+  createMirrorState, ensureMirrorIndexes, handleGroupsUpdate, handleUpsert, splitContent, webhookUsername,
+} from '../whatsappMirror/mirror.js';
+import { createWhatsappRouter, istDayStart } from '../whatsappMirror/routes.js';
+import { createSecretBox } from '../whatsappMirror/secretBox.js';
+import { createSession } from '../whatsappMirror/session.js';
+
+const SECRET = 'test-only-secret-0123456789-abcdefghij';
+const GUILD = '900000000000000001';
+const NOW = Date.parse('2026-11-02T10:00:00Z');
+const TS = NOW / 1000;
+const quiet = { log() {}, warn() {}, error() {}, info() {}, debug() {}, trace() {}, level: 'silent', child() { return quiet; } };
+let mongo, db, box;
+
+before(async () => {
+  process.env.JWT_SECRET = 'whatsapp-test-only-secret';
+  mongo = await MongoMemoryServer.create({ instance: { launchTimeout: 60000 } });
+  await mongoose.connect(mongo.getUri());
+  db = mongoose.connection.db;
+  box = createSecretBox(SECRET);
+  await ensureMirrorIndexes(db);
+  await createAuthStore({ db, box }).ensureIndexes();
+});
+after(async () => {
+  await mongoose.disconnect();
+  if (mongo) await mongo.stop();
+});
+beforeEach(async () => {
+  await Promise.all(['wa_auth', 'wa_auth_keys', 'wa_locks', 'wa_mirrored', 'wa_groups'].map((c) => db.collection(c).deleteMany({})));
+});
+
+test('secret must be at least 32 characters', () => {
+  assert.throws(() => createSecretBox(undefined));
+  assert.throws(() => createSecretBox('short'));
+});
+
+test('auth store round trips, encrypts at rest, deletes and clears', async () => {
+  const store = createAuthStore({ db, box, logger: quiet });
+  assert.equal(await store.isLinked(), false);
+  const first = await store.load();
+  first.state.creds.account = { details: Buffer.from('linked') };
+  await first.saveCreds();
+  const again = await store.load();
+  assert.equal(await store.isLinked(), true);
+  assert.deepEqual(Buffer.from(again.state.creds.noiseKey.private), Buffer.from(first.state.creds.noiseKey.private));
+
+  await store.keys.set({ session: { a: Buffer.from('plain-session-bytes') }, 'app-state-sync-key': { k: { keyData: Buffer.from('kd') } } });
+  assert.equal(Buffer.from((await store.keys.get('session', ['a', 'missing'])).a).toString(), 'plain-session-bytes');
+  assert.equal(Buffer.from((await store.keys.get('app-state-sync-key', ['k'])).k.keyData).toString(), 'kd');
+  const disk = JSON.stringify([await db.collection('wa_auth_keys').find().toArray(), await db.collection('wa_auth').find().toArray()]);
+  assert.ok(!disk.includes('plain-session-bytes'));
+  assert.ok(!disk.includes(Buffer.from('plain-session-bytes').toString('base64')));
+  assert.ok(!disk.includes('noiseKey'));
+  assert.throws(() => createSecretBox(`${SECRET}x`).open(box.seal('v')));
+
+  await store.keys.set({ session: { a: null } });
+  assert.deepEqual(await store.keys.get('session', ['a']), {});
+  await store.clear();
+  assert.equal(await db.collection('wa_auth').countDocuments(), 0);
+  assert.equal(await db.collection('wa_auth_keys').countDocuments(), 0);
+});
+
+test('only one holder gets the lease until it expires or is released', async () => {
+  let clock = NOW;
+  const a = createLock({ db, holder: 'a', now: () => clock });
+  const b = createLock({ db, holder: 'b', now: () => clock });
+  assert.equal(await a.acquire(), true);
+  assert.equal(await b.acquire(), false);
+  assert.equal(await a.acquire(), true);
+  assert.equal(await b.currentHolder(), 'a');
+  clock += 61_000;
+  assert.equal(await b.acquire(), true);
+  assert.equal(await a.renew(), false);
+  await a.release(); // not the holder, must not free b's lease
+  assert.equal(await a.acquire(), false);
+  await b.release();
+  assert.equal(await a.acquire(), true);
+});
+
+function fakeDiscord() {
+  let seq = 100000;
+  const channels = [];
+  const calls = { posts: [], channels: [], categories: [], hooks: [], renames: [] };
+  const fail = [];
+  return {
+    calls, channels, fail,
+    async listGuildChannels() { return [...channels]; },
+    async createCategory(guildId, body) {
+      const cat = { id: String(seq++), type: 4, name: body.name, parent_id: null };
+      channels.push(cat);
+      calls.categories.push({ ...cat, permissionOverwrites: body.permissionOverwrites });
+      return cat;
+    },
+    async createTextChannel(guildId, body) {
+      const ch = { id: String(seq++), type: 0, name: body.name, parent_id: body.parentId };
+      channels.push(ch);
+      calls.channels.push({ ...ch, ...body });
+      return ch;
+    },
+    async createWebhook(channelId) {
+      const hook = { id: String(seq++), token: `hooktoken-${seq}` };
+      calls.hooks.push({ channelId, ...hook });
+      return hook;
+    },
+    async executeWebhook(id, token, message) {
+      const err = fail.shift();
+      if (err) throw err;
+      calls.posts.push({ id, token, ...message });
+      return { id: String(seq++) };
+    },
+    async renameChannel(id, name) { calls.renames.push({ id, name }); },
+  };
+}
+
+function setup({ discord = fakeDiscord(), download, roleId = '700000000000000007' } = {}) {
+  const downloads = [];
+  const deps = {
+    db, box, discord,
+    state: createMirrorState(),
+    config: { guildId: GUILD, categoryName: 'WhatsApp', roleId, botUserId: '800000000000000008' },
+    me: { id: '911111111111:2@s.whatsapp.net', name: 'Flashfire Ops' },
+    now: () => NOW,
+    connectedAt: NOW,
+    logger: quiet,
+    sock: {
+      groupMetadata: async (jid) => ({ subject: `Team ${jid.split('@')[0]}` }),
+      downloadMedia: async (m) => { downloads.push(m.key.id); return download ? download(m) : Buffer.from('file-bytes'); },
+    },
+  };
+  return { deps, discord, downloads };
+}
+
+let ids = 0;
+const msg = (message, { jid = '1203@g.us', id = `M${++ids}`, ts = TS, pushName = 'Asha', fromMe = false, key = {} } = {}) => ({
+  key: { remoteJid: jid, id, fromMe, participant: '919876543210@s.whatsapp.net', ...key },
+  messageTimestamp: ts,
+  pushName,
+  message,
+});
+const run = (deps, messages, type = 'notify') => handleUpsert({ messages, type }, deps);
+
+test('text goes to a new private channel through its webhook, token encrypted', async () => {
+  const { deps, discord } = setup();
+  await run(deps, [msg({ conversation: 'hello team' })]);
+  assert.equal(discord.calls.categories[0].name, 'WhatsApp');
+  const [channel] = discord.calls.channels;
+  assert.equal(channel.name, 'team-1203');
+  assert.equal(channel.topic, 'WhatsApp group: Team 1203');
+  assert.deepEqual(channel.permissionOverwrites[0], { id: GUILD, type: 0, allow: '0', deny: '1024' });
+  assert.deepEqual(channel.permissionOverwrites.at(-1), { id: '700000000000000007', type: 0, allow: '66560', deny: '0' });
+  assert.equal(discord.calls.posts[0].content, 'hello team');
+  assert.equal(discord.calls.posts[0].username, 'Asha (WhatsApp)');
+  const group = await db.collection('wa_groups').findOne({ jid: '1203@g.us' });
+  assert.equal(group.messages, 1);
+  assert.notEqual(group.webhookToken, discord.calls.hooks[0].token);
+  assert.equal(box.open(group.webhookToken), discord.calls.hooks[0].token);
+  assert.equal((await db.collection('wa_mirrored').findOne({})).status, 'sent');
+});
+
+test('image with caption is one post with a file', async () => {
+  const { deps, discord } = setup();
+  await run(deps, [msg({ imageMessage: { caption: 'the screenshot', mimetype: 'image/jpeg', fileLength: 10 } })]);
+  const [post] = discord.calls.posts;
+  assert.equal(post.content, 'the screenshot');
+  assert.equal(post.files.length, 1);
+  assert.match(post.files[0].name, /^image-.*\.jpg$/);
+});
+
+test('voice notes are .ogg, documents keep their name', async () => {
+  const { deps, discord } = setup();
+  await run(deps, [
+    msg({ audioMessage: { ptt: true, mimetype: 'audio/ogg; codecs=opus' } }),
+    msg({ documentWithCaptionMessage: { message: { documentMessage: { fileName: 'resume.pdf', caption: 'cv' } } } }),
+  ]);
+  assert.match(discord.calls.posts[0].files[0].name, /\.ogg$/);
+  assert.equal(discord.calls.posts[1].files[0].name, 'resume.pdf');
+  assert.equal(discord.calls.posts[1].content, 'cv');
+});
+
+test('a document over 20 MiB is not downloaded, only described', async () => {
+  const { deps, discord, downloads } = setup();
+  const fileLength = { toNumber: () => 25 * 1024 * 1024 };
+  await run(deps, [msg({ documentMessage: { fileName: 'big.zip', fileLength } })]);
+  assert.equal(downloads.length, 0);
+  assert.equal(discord.calls.posts[0].content, '[attachment too large for Discord: big.zip, 25.0 MB]');
+  assert.equal(discord.calls.posts[0].files, undefined);
+});
+
+test('a download failure still posts the note and counts as failed', async () => {
+  const { deps, discord } = setup({ download: () => { throw new Error('410 gone'); } });
+  await run(deps, [msg({ imageMessage: { caption: 'c' } })]);
+  assert.match(discord.calls.posts[0].content, /^c\n\[attachment could not be downloaded/);
+  assert.equal((await db.collection('wa_mirrored').findOne({})).status, 'failed');
+});
+
+test('Discord refusing the upload size falls back to text', async () => {
+  const discord = fakeDiscord();
+  discord.fail.push(new DiscordApiError('too big', { status: 413 }));
+  const { deps } = setup({ discord });
+  await run(deps, [msg({ imageMessage: { caption: 'c', mimetype: 'image/png' } })]);
+  assert.equal(discord.calls.posts.length, 1);
+  assert.match(discord.calls.posts[0].content, /too large for Discord/);
+});
+
+test('view-once media is announced, never downloaded', async () => {
+  const { deps, discord, downloads } = setup();
+  await run(deps, [
+    msg({ viewOnceMessageV2: { message: { imageMessage: {} } } }),
+    { key: { remoteJid: '1203@g.us', id: 'VO', isViewOnce: true }, messageTimestamp: TS },
+  ]);
+  assert.equal(downloads.length, 0);
+  assert.equal(discord.calls.posts.length, 2);
+  for (const p of discord.calls.posts) assert.equal(p.content, '[view-once media, not available to linked devices]');
+});
+
+test('replies carry a quote line and own messages use the account name', async () => {
+  const { deps, discord } = setup();
+  await run(deps, [
+    msg({ conversation: 'first' }),
+    msg({ extendedTextMessage: { text: 'agreed', contextInfo: { participant: '919876543210@s.whatsapp.net', quotedMessage: { conversation: 'q'.repeat(200) } } } }, { fromMe: true }),
+  ]);
+  assert.equal(discord.calls.posts[1].content, `> replying to Asha: ${'q'.repeat(80)}\nagreed`);
+  assert.equal(discord.calls.posts[1].username, 'Flashfire Ops (WhatsApp)');
+});
+
+test('the same message twice posts once, for notify and append', async () => {
+  const { deps, discord } = setup();
+  const m = msg({ conversation: 'once' });
+  await run(deps, [m, m]);
+  await run(deps, [m], 'append');
+  assert.equal(discord.calls.posts.length, 1);
+});
+
+test('non-group, old, reaction, protocol and empty messages are ignored', async () => {
+  const { deps, discord } = setup();
+  await run(deps, [
+    msg({ conversation: 'dm' }, { jid: '919876543210@s.whatsapp.net' }),
+    msg({ conversation: 'status' }, { jid: 'status@broadcast' }),
+    msg({ conversation: 'news' }, { jid: '1@newsletter' }),
+    msg({ conversation: 'old' }, { ts: TS - 61 }),
+    msg({ reactionMessage: { text: 'x' } }),
+    msg({ protocolMessage: { type: 0 } }),
+    msg({ senderKeyDistributionMessage: {} }),
+    msg(undefined),
+  ]);
+  await run(deps, [msg({ conversation: 'history' })], 'other');
+  assert.equal(discord.calls.posts.length, 0);
+  assert.equal(await db.collection('wa_mirrored').countDocuments(), 0);
+  await run(deps, [msg({ conversation: 'just inside' }, { ts: TS - 59 })], 'append');
+  assert.equal(discord.calls.posts.length, 1);
+});
+
+test('a disabled group is skipped', async () => {
+  const { deps, discord } = setup();
+  await db.collection('wa_groups').insertOne({ jid: '1203@g.us', enabled: false });
+  await run(deps, [msg({ conversation: 'secret' })]);
+  assert.equal(discord.calls.posts.length, 0);
+  assert.equal(discord.calls.channels.length, 0);
+  assert.equal((await db.collection('wa_mirrored').findOne({})).status, 'skipped');
+});
+
+test('long text is split in order', async () => {
+  const { deps, discord } = setup();
+  const text = `${'a'.repeat(1900)}\n${'b'.repeat(1900)}\n${'c'.repeat(500)}`;
+  await run(deps, [msg({ conversation: text })]);
+  assert.equal(discord.calls.posts.length, 3);
+  assert.ok(discord.calls.posts.every((p) => p.content.length <= 2000));
+  assert.equal(discord.calls.posts.map((p) => p.content).join('\n'), text);
+  assert.equal(splitContent('x'.repeat(4001)).join('').length, 4001);
+  assert.ok(splitContent(`${'x'.repeat(1999)}\u{1F600}`).every((p) => p.isWellFormed()));
+});
+
+test('webhook names never contain reserved words and fit 80 characters', () => {
+  for (const name of ['Discord Mod', 'CLYDE', 'diSCORDclyde', 'x'.repeat(200)]) {
+    const out = webhookUsername(name);
+    assert.ok(out.length <= 80);
+    assert.doesNotMatch(out, /discord|clyde/i);
+    assert.match(out, / \(WhatsApp\)$/);
+  }
+  assert.equal(webhookUsername(''), 'Unknown (WhatsApp)');
+});
+
+test('concurrent messages create one channel and keep order', async () => {
+  const { deps, discord } = setup();
+  await Promise.all([run(deps, [msg({ conversation: '1' })]), run(deps, [msg({ conversation: '2' })])]);
+  assert.equal(discord.calls.channels.length, 1);
+  assert.equal(discord.calls.hooks.length, 1);
+  assert.deepEqual(discord.calls.posts.map((p) => p.content), ['1', '2']);
+});
+
+test('a full category rolls over to "WhatsApp 2", and two groups do not create it twice', async () => {
+  const { deps, discord } = setup();
+  discord.channels.push({ id: '500000', type: 4, name: 'WhatsApp' });
+  for (let i = 0; i < 50; i++) discord.channels.push({ id: `6000${i + 10}`, type: 0, name: `c${i}`, parent_id: '500000' });
+  await run(deps, [msg({ conversation: 'a' }, { jid: '1@g.us' }), msg({ conversation: 'b' }, { jid: '2@g.us' })]);
+  assert.deepEqual(discord.calls.categories.map((c) => c.name), ['WhatsApp 2']);
+  assert.ok(discord.calls.channels.every((c) => c.parentId === discord.calls.categories[0].id));
+});
+
+test('a deleted webhook is recreated on the same channel, a deleted channel from scratch', async () => {
+  const { deps, discord } = setup();
+  await run(deps, [msg({ conversation: 'a' })]);
+  discord.fail.push(new DiscordApiError('gone', { status: 404, code: 10015 }));
+  await run(deps, [msg({ conversation: 'b' })]);
+  assert.equal(discord.calls.hooks.length, 2);
+  assert.equal(discord.calls.channels.length, 1);
+  discord.fail.push(new DiscordApiError('gone', { status: 404, code: 10003 }));
+  await run(deps, [msg({ conversation: 'c' })]);
+  assert.equal(discord.calls.channels.length, 2);
+  assert.deepEqual(discord.calls.posts.map((p) => p.content), ['a', 'b', 'c']);
+});
+
+test('a failed post is recorded on the message and the group', async () => {
+  const discord = fakeDiscord();
+  discord.fail.push(new DiscordApiError('Discord POST failed with 403', { status: 403 }));
+  const { deps } = setup({ discord });
+  await run(deps, [msg({ conversation: 'a' })]);
+  assert.equal((await db.collection('wa_mirrored').findOne({})).status, 'failed');
+  assert.match((await db.collection('wa_groups').findOne({})).lastError, /403/);
+});
+
+test('a subject change renames the channel only when the slug changes', async () => {
+  const { deps, discord } = setup();
+  await run(deps, [msg({ conversation: 'a' })]);
+  await handleGroupsUpdate([{ id: '1203@g.us', subject: 'TEAM 1203!' }], deps);
+  assert.equal(discord.calls.renames.length, 0);
+  await handleGroupsUpdate([{ id: '1203@g.us', subject: 'Placements' }, { id: '9@g.us', subject: 'unknown' }], deps);
+  assert.deepEqual(discord.calls.renames.map((r) => r.name), ['placements']);
+});
+
+// ---- session state machine with a fake socket ----
+function fakeSocket() {
+  const sock = {
+    ev: new EventEmitter(),
+    user: { id: '911:1@s.whatsapp.net', name: 'Ops' },
+    ended: false,
+    end: async () => { sock.ended = true; },
+    logout: async () => {},
+    requestPairingCode: async () => 'ABCD1234',
+  };
+  return sock;
+}
+const tick = () => new Promise((r) => setTimeout(r, 60));
+const closeWith = (statusCode) => ({ connection: 'close', lastDisconnect: { error: { message: 'closed', output: { statusCode } } } });
+
+function makeSession(overrides = {}) {
+  const sockets = [];
+  const authStore = createAuthStore({ db, box, logger: quiet });
+  const session = createSession({
+    enabled: true,
+    authStore,
+    lock: createLock({ db }),
+    makeSocket: () => { const s = fakeSocket(); sockets.push(s); return s; },
+    onEvent: async () => {},
+    logger: quiet,
+    ...overrides,
+  });
+  return { session, sockets, authStore };
+}
+async function link(authStore) {
+  const auth = await authStore.load();
+  auth.state.creds.account = { details: Buffer.from('x') };
+  await auth.saveCreds();
+}
+
+test('session: disabled refuses to connect with 503', async () => {
+  const { session } = makeSession({ enabled: false });
+  assert.equal(session.getStatus().state, 'disabled');
+  await assert.rejects(session.connect(), { status: 503 });
+});
+
+test('session: QR, pairing code, open, then conflicting connect is 409', async () => {
+  const { session, sockets } = makeSession();
+  await assert.rejects(session.requestPairingCode('919876543210'), { status: 409 });
+  await session.connect();
+  sockets[0].ev.emit('connection.update', { qr: 'qr-data' });
+  await tick();
+  assert.equal(session.getStatus().state, 'qr');
+  assert.match(session.getStatus().qrDataUrl, /^data:image\/png/);
+  assert.equal(await session.requestPairingCode('919876543210'), 'ABCD1234');
+  sockets[0].ev.emit('connection.update', { connection: 'open' });
+  await tick();
+  assert.equal(session.getStatus().state, 'open');
+  assert.equal(session.getStatus().qrDataUrl, null);
+  assert.equal(session.getStatus().me.name, 'Ops');
+  await assert.rejects(session.connect(), { status: 409 });
+  await session.close();
+  assert.equal(await db.collection('wa_locks').countDocuments(), 0);
+});
+
+test('session: logged out clears the stored session, replaced does not reconnect', async () => {
+  const { session, sockets, authStore } = makeSession();
+  await link(authStore);
+  await session.autoStart();
+  sockets[0].ev.emit('connection.update', closeWith(440));
+  await tick();
+  assert.equal(session.getStatus().state, 'conflict');
+  assert.equal(await authStore.isLinked(), true);
+  assert.equal(sockets.length, 1);
+
+  await session.connect();
+  sockets[1].ev.emit('connection.update', closeWith(401));
+  await tick();
+  assert.equal(session.getStatus().state, 'logged_out');
+  assert.equal(await authStore.isLinked(), false);
+  assert.equal(sockets.length, 2);
+  await session.close();
+});
+
+test('session: restart required reconnects, expired QR does not', async () => {
+  const { session, sockets } = makeSession();
+  await session.connect();
+  sockets[0].ev.emit('connection.update', closeWith(515));
+  await tick();
+  assert.equal(sockets.length, 2);
+  sockets[1].ev.emit('connection.update', closeWith(408));
+  await tick();
+  assert.equal(session.getStatus().state, 'logged_out');
+  assert.equal(sockets.length, 2);
+  await session.close();
+});
+
+test('session: a lease held elsewhere gives 409 and conflict', async () => {
+  await createLock({ db, holder: 'other-host' }).acquire();
+  const { session, sockets } = makeSession();
+  await assert.rejects(session.connect(), { status: 409 });
+  assert.equal(session.getStatus().state, 'conflict');
+  assert.equal(session.getStatus().lockHolder, 'other-host');
+  await assert.rejects(session.logout(), { status: 409 });
+  assert.equal(sockets.length, 0);
+});
+
+// ---- routes ----
+async function withServer(session, fn) {
+  const app = express();
+  app.use(express.json());
+  app.use('/api/whatsapp', createWhatsappRouter({ getSession: () => session, getDb: () => db, getGuildId: () => GUILD, logger: quiet }));
+  const server = await new Promise((resolve) => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
+  try {
+    await fn(`http://127.0.0.1:${server.address().port}/api/whatsapp`);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+}
+async function call(base, user, path, method = 'GET', body) {
+  const headers = { 'Content-Type': 'application/json' };
+  if (user) headers.Authorization = `Bearer ${jwt.sign({ userId: user._id }, process.env.JWT_SECRET)}`;
+  const res = await fetch(base + path, { method, headers, ...(body ? { body: JSON.stringify(body) } : {}) });
+  return { status: res.status, ...(await res.json()) };
+}
+
+test('routes: auth, validation, disabled, status and groups', async () => {
+  const [admin, employee] = await UserModel.create([
+    { email: 'wa-admin@example.test', password: 'x', role: 'admin' },
+    { email: 'wa-bda@example.test', password: 'x', role: 'bda' },
+  ]);
+  const { session } = makeSession({ enabled: false });
+  await db.collection('wa_groups').insertMany([
+    { jid: 'old@g.us', subject: 'Old', lastMessageAt: new Date(NOW - 1000), webhookToken: 'sealed' },
+    { jid: 'new@g.us', subject: 'New', discordChannelId: '123456', lastMessageAt: new Date(NOW) },
+  ]);
+  await db.collection('wa_mirrored').insertMany([
+    { chatJid: 'new@g.us', msgId: '1', status: 'sent', createdAt: new Date() },
+    { chatJid: 'new@g.us', msgId: '2', status: 'failed', createdAt: new Date() },
+    { chatJid: 'new@g.us', msgId: '3', status: 'sent', createdAt: new Date(istDayStart().getTime() - 1) },
+  ]);
+  await withServer(session, async (base) => {
+    assert.equal((await call(base, null, '/status')).status, 401);
+    assert.equal((await call(base, employee, '/status')).status, 403);
+    assert.equal((await call(base, employee, '/connect', 'POST')).status, 403);
+
+    const status = await call(base, admin, '/status');
+    assert.equal(status.state, 'disabled');
+    assert.deepEqual(status.stats, { groups: 2, mirroredToday: 1, failedToday: 1 });
+
+    assert.equal((await call(base, admin, '/connect', 'POST')).status, 503);
+    assert.equal((await call(base, admin, '/logout', 'POST')).status, 503);
+    assert.equal((await call(base, admin, '/pairing-code', 'POST', { phone: '12ab' })).status, 400);
+    assert.equal((await call(base, admin, '/pairing-code', 'POST', { phone: '+91 98765 43210' })).status, 503);
+
+    const { groups } = await call(base, admin, '/groups');
+    assert.deepEqual(groups.map((g) => g.jid), ['new@g.us', 'old@g.us']);
+    assert.equal(groups[0].discordChannelUrl, `https://discord.com/channels/${GUILD}/123456`);
+    assert.ok(!('webhookToken' in groups[1]));
+
+    const off = await call(base, admin, `/groups/${encodeURIComponent('new@g.us')}`, 'PATCH', { enabled: false });
+    assert.equal(off.group.enabled, false);
+    assert.equal((await call(base, admin, '/groups/new@g.us', 'PATCH', { enabled: 'no' })).status, 400);
+    assert.equal((await call(base, admin, '/groups/none@g.us', 'PATCH', { enabled: true })).status, 404);
+  });
+});

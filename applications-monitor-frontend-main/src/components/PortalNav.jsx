@@ -20,6 +20,7 @@ const ITEMS = {
   jobsAdded: { to: '/jobs-added', label: 'Jobs Added', tone: 'bg-rose-600 hover:bg-rose-700', dot: 'border-rose-600' },
   notifications: { to: '/notifications', label: 'Notifications', tone: 'bg-fuchsia-600 hover:bg-fuchsia-700', dot: 'border-fuchsia-600' },
   clientMails: { to: '/client-mails', label: 'Client Mails', tone: 'bg-cyan-600 hover:bg-cyan-700', dot: 'border-cyan-600' },
+  whatsappMirror: { to: '/whatsapp-mirror', label: 'WhatsApp mirror', tone: 'bg-green-600 hover:bg-green-700', dot: 'border-green-600' },
   onboarding: { to: '/client-onboarding', label: 'Client Onboarding', tone: 'bg-sky-600 hover:bg-sky-700', dot: 'border-sky-600' },
 };
 
@@ -42,8 +43,8 @@ function navItemsFor(user) {
     return [...new Set(keys)].map((key) => ITEMS[key]);
   }
   const keys = ['clients', 'plan', 'register', 'managers', 'analysis', 'jobsAdded', 'scheduler', 'performance'];
-  // Delivery log and inbox mail for every client, so the APIs are admin only; hide the tabs from everyone else.
-  if (role === 'admin') keys.push('notifications', 'clientMails');
+  // Delivery log, inbox mail and the WhatsApp login have admin only APIs; hide the tabs from everyone else.
+  if (role === 'admin') keys.push('notifications', 'whatsappMirror', 'clientMails');
   return keys.map((key) => ITEMS[key]);
 }
 

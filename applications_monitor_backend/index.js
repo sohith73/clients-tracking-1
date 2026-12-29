@@ -1,4 +1,5 @@
 import { attendanceRouter } from './attendance/router.js';
+import { whatsappRouter, startWhatsappMirror, closeWhatsappMirror } from './whatsappMirror/index.js';
 import express from 'express';
 import Stripe from 'stripe';
 import { registerDiscordRoutes } from './discordBot/discordRoutes.js';
@@ -3369,6 +3370,7 @@ const deleteClient = async (req, res) => {
 app.post('/api/auth/verify-credentials', verifyCredentials);
 app.post('/api/auth/login', login);
 app.use('/api/attendance', attendanceRouter);
+app.use('/api/whatsapp', whatsappRouter);
 
 app.post('/api/auth/refresh', verifyToken, refreshToken);
 app.post('/api/auth/request-otp', requestOtp);
@@ -10795,6 +10797,9 @@ dbReady
         console.error('❌ [Startup] syncClientNumbersToOnboardingJobs threw:', e?.message || e);
       }
 
+      // WhatsApp group -> Discord mirror. Never throws; a failure leaves the HTTP server running.
+      startWhatsappMirror();
+
       // Start the automated call sweep job
       try {
         startCallSweepJob();
@@ -10962,7 +10967,7 @@ process.on('SIGTERM', () => {
   if (callSweepInterval) {
     clearInterval(callSweepInterval);
   }
-  process.exit(0);
+  closeWhatsappMirror().finally(() => process.exit(0));
 });
 
 process.on('SIGINT', () => {
@@ -10970,5 +10975,5 @@ process.on('SIGINT', () => {
   if (callSweepInterval) {
     clearInterval(callSweepInterval);
   }
-  process.exit(0);
+  closeWhatsappMirror().finally(() => process.exit(0));
 });

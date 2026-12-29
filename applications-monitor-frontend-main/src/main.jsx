@@ -37,6 +37,7 @@ const ClientOnboarding = React.lazy(() => import('./components/ClientOnboarding.
 const AdminSummariesPage = React.lazy(() => import('./components/AdminSummariesPage.jsx'));
 const AiResumePage = React.lazy(() => import('./components/AiResumePage.jsx'));
 const AutoExtensionReport = React.lazy(() => import('./components/AutoExtensionReport.jsx'));
+const WhatsAppMirrorPage = React.lazy(() => import('./components/WhatsAppMirrorPage.jsx'));
 
 
 const router = createBrowserRouter([
@@ -73,7 +74,8 @@ const router = createBrowserRouter([
       { path: '/client-mails', element: <Lazy><ClientMailsPage /></Lazy> },
       { path: '/ai-summaries', element: <Lazy><AdminSummariesPage /></Lazy> },
       { path: '/ai-resume', element: <Lazy><AiResumePage /></Lazy> },
-      { path: '/auto-extension', element: <Lazy><AutoExtensionReport /></Lazy> }
+      { path: '/auto-extension', element: <Lazy><AutoExtensionReport /></Lazy> },
+      { path: '/whatsapp-mirror', element: <Lazy><WhatsAppMirrorPage /></Lazy> }
     ]
   }
 ]);
