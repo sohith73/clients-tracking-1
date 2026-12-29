@@ -25,8 +25,8 @@ Code lives in `applications_monitor_backend/whatsappMirror/`.
 | `DISCORD_WHATSAPP_CATEGORY_NAME` | no | Category name, default `WhatsApp`. |
 | `DISCORD_WHATSAPP_ROLE_ID` | no | Role that can read the mirrored channels. |
 | `DISCORD_WHATSAPP_WATCHERS` | no | Discord usernames or user IDs added to every channel. Default `sohith73,ajrocks5711,adit89917,pranjal_2001,pranav_112299`. |
-| `DISCORD_WHATSAPP_REPLY_PINGS` | no | Tagged when a client writes, next to the manager. Default `pranjal_2001`. |
-| `DISCORD_WHATSAPP_MANAGERS` | no | Dashboard manager name to Discord username. Default `sonali:sonali16,subhangi:subhangisharma0966`. |
+| `DISCORD_WHATSAPP_REPLY_PINGS` | no | Cc'd when a client writes, after the CSM. Default `pranjal_2001`. |
+| `DISCORD_WHATSAPP_MANAGERS` | no | CSM name to Discord username. Default `sonali:sonali16,subhangi:subhangisharma0966`. |
 | `DISCORD_WHATSAPP_PING_COOLDOWN_MIN` | no | Minutes before an unanswered client is pinged again. Default 30. |
 | `WHATSAPP_TEAM_NUMBERS` | no | Team WhatsApp numbers: never mirrored, and their messages count as a reply. The company number always counts. |
 | `WHATSAPP_CLIENT_ONLY` | no | Default `true`: only client messages are mirrored. `false` mirrors everyone. |
@@ -46,13 +46,24 @@ A client quoting a team message still shows the "replying to" line, so the conte
 `GET /api/whatsapp/team` lists who currently counts as team and in how many groups.
 If a teammate is in fewer groups than the threshold, add their number to `WHATSAPP_TEAM_NUMBERS`.
 
-## Who gets tagged
-When a group gets its channel, the watchers and the client's dashboard manager get access to it and are tagged once in an intro message.
-The client is found by matching the group name to a client's full name in `users` (for example "Flashfire x Asha Rao").
-If two clients match, or none, the intro says so and only the watchers are added.
-The client's `dashboardManager` is mapped to a Discord username through `DISCORD_WHATSAPP_MANAGERS`.
+## Which channel a group posts in
+Group names carry the client number, for example "Flashfire 5972 GB PRM2708".
+The mirror reads standalone numbers from the name (5972, not the 2708 in PRM2708) and looks them up in `dashboardtrackings`, then `onboardingjobs`.
+If no number matches, a client's full name in the group name is the fallback.
 
-When a client writes, the bot tags the dashboard manager and Pranjal with "please reply to this client on WhatsApp" and a link to the message.
+When the client has an onboarding channel (`discord_client_threads`, made by the onboarding bot), the group's messages go there.
+Otherwise a channel is made under the WhatsApp category.
+A group without an onboarding channel is checked again every 30 minutes; once the channel exists, the group moves there and leaves a "now posts in" note in the old channel.
+The old channel is not deleted.
+The mirror never renames an onboarding channel.
+
+## Who gets tagged
+When a group is linked to a channel, the watchers and the client's CSM get access and are tagged once in an intro message.
+The CSM comes from the client's latest `onboardingjobs` row (`csmName`, `csmEmail`); the dashboard manager is the fallback.
+The CSM's Discord account is found in this order: `discordUserId` on their `tracking_portal_users` row, then `DISCORD_WHATSAPP_MANAGERS` (Sonali to `sonali16`, Subhangi to `subhangisharma0966`), then a unique name match in the server.
+
+When a client writes, the bot posts `@CSM please reply to this client on WhatsApp. cc @Pranjal` with a link to the message.
+If the CSM is not found on Discord, the ping still goes to Pranjal and names the CSM.
 More client messages in the same burst do not ping again.
 A message from the company number or a `WHATSAPP_TEAM_NUMBERS` number marks the group answered.
 If nobody answers, the ping repeats after the cooldown.

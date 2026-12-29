@@ -501,9 +501,10 @@ test('routes: auth, validation, disabled, status and groups', async () => {
   });
 });
 
-// ── Tagging: watchers, dashboard manager, reply pings ──
+// ── Tagging and routing: client number, onboarding channel, CSM, reply pings ──
 
-const { createNotifier, matchClient, managerHandle, parseHandles, parseManagerMap, resolveHandle } = await import('../whatsappMirror/notify.js');
+const { createNotifier, managerHandle, parseHandles, parseManagerMap, resolveHandle } = await import('../whatsappMirror/notify.js');
+const { createClientLookup, matchClient, numbersInSubject } = await import('../whatsappMirror/clientLookup.js');
 
 const MEMBERS = [
   ['111111111111111111', 'sohith73'], ['222222222222222222', 'ajrocks5711'], ['333333333333333333', 'adit_89917'],
@@ -511,31 +512,44 @@ const MEMBERS = [
   ['666666666666666666', 'sonali16'], ['777777777777777777', 'subhangisharma0966'],
 ].map(([id, username]) => ({ user: { id, username } }));
 const W = MEMBERS.slice(0, 5).map((m) => m.user.id);
-const SONALI = '666666666666666666';
+const SUBHANGI = '777777777777777777';
 const PRANJAL = '444444444444444444';
+const ONBOARDING = '990000000000005972';
+const SUBJECT = 'Flashfire 5972 GB PRM2708';
+let ASHA_ID;
 
-function taggingSetup({ members = MEMBERS, teamNumbers = [] } = {}) {
+function taggingSetup({ members = MEMBERS, teamNumbers = [], subject = SUBJECT } = {}) {
   const base = setup();
   const d = base.discord;
   d.calls.grants = [];
   d.calls.messages = [];
+  d.live = new Set([ONBOARDING]);
   d.listGuildMembers = async () => members;
   d.grantChannelAccess = async (channelId, ids) => { d.calls.grants.push({ channelId, ids }); };
   d.postMessage = async (channelId, body) => { d.calls.messages.push({ channelId, ...body }); return { id: '1' }; };
+  d.getChannel = async (id) => {
+    if (d.live.has(id) || d.channels.some((c) => c.id === id)) return { id };
+    throw new DiscordApiError('Unknown Channel', { status: 404, code: 10003 });
+  };
   let clock = NOW;
   base.deps.now = () => clock;
+  base.deps.clients = createClientLookup({ db, now: () => clock });
   base.deps.notifier = createNotifier({ db, discord: d, logger: quiet, now: () => clock, config: { guildId: GUILD, teamNumbers } });
   base.tick = (ms) => { clock += ms; };
-  base.deps.sock.groupMetadata = async () => ({ subject: 'Flashfire x Asha Rao' });
+  base.deps.sock.groupMetadata = async () => ({ subject });
   return base;
 }
+const linkOnboarding = () => db.collection('discord_client_threads').insertOne({ userId: String(ASHA_ID), threadId: ONBOARDING, clientEmail: 'asha@example.com' });
 
 beforeEach(async () => {
-  await db.collection('users').deleteMany({});
-  await db.collection('users').insertMany([
+  await Promise.all(['users', 'dashboardtrackings', 'onboardingjobs', 'tracking_portal_users', 'discord_client_threads'].map((c) => db.collection(c).deleteMany({})));
+  const { insertedIds } = await db.collection('users').insertMany([
     { name: 'Asha Rao', email: 'asha@example.com', dashboardManager: 'Sonali' },
     { name: 'Ravi Kumar', email: 'ravi@example.com', dashboardManager: 'Subhangi Sharma' },
   ]);
+  ASHA_ID = insertedIds[0];
+  await db.collection('dashboardtrackings').insertOne({ email: 'asha@example.com', clientNumber: 5972 });
+  await db.collection('onboardingjobs').insertOne({ clientEmail: 'asha@example.com', csmName: 'Subhangi Sharma', csmEmail: 'subhangi@flashfirehq.com', createdAt: new Date(NOW) });
 });
 
 test('handles, manager map and username resolution', () => {
@@ -552,73 +566,111 @@ test('handles, manager map and username resolution', () => {
   assert.equal(managerHandle('Someone Else', parseManagerMap('sonali:sonali16')), null);
 });
 
-test('client match needs the full name and refuses ties', () => {
+test('client number comes from standalone digits; the full name is the fallback and refuses ties', async () => {
+  assert.deepEqual(numbersInSubject('Flashfire 5972 GB PRM2708'), ['5972']);
+  assert.deepEqual(numbersInSubject('flashfire-57110-t 0042'), ['57110', '42']);
+  assert.deepEqual(numbersInSubject('Team chat'), []);
   const users = [{ name: 'Asha Rao' }, { name: 'Asha' }, { name: 'Raj' }];
   assert.equal(matchClient('Flashfire x Asha Rao', users).name, 'Asha Rao');
-  assert.equal(matchClient('Raj group', users), null); // too short for a one-word name
+  assert.equal(matchClient('Raj group', users), null);
   assert.equal(matchClient('Asha Rao and Ravi Kumar', [{ name: 'Asha Rao' }, { name: 'Ravi Kumar' }]), null);
+
+  const lookup = createClientLookup({ db });
+  const byNumber = await lookup.lookup(SUBJECT);
+  assert.equal(byNumber.email, 'asha@example.com');
+  assert.equal(byNumber.clientNumber, 5972);
+  assert.equal(byNumber.csmName, 'Subhangi Sharma');
+  assert.equal(byNumber.onboardingChannelId, null);
+  assert.equal((await lookup.lookup('Flashfire x Ravi Kumar')).email, 'ravi@example.com');
+  assert.equal(await lookup.lookup('Flashfire 9999 nobody'), null);
 });
 
-test('new channel: watchers and manager get access and one intro tag', async () => {
+test('with an onboarding channel the group posts there, no WhatsApp channel is made', async () => {
+  await linkOnboarding();
   const { deps, discord } = taggingSetup();
-  await run(deps, [msg({ conversation: 'hi' }, { jid: '5001@g.us' }), msg({ conversation: 'again' }, { jid: '5001@g.us' })]);
-  const channelId = discord.calls.channels[0].id;
-  assert.deepEqual(discord.calls.grants, [{ channelId, ids: [...W, SONALI] }]);
-  const intro = discord.calls.messages[0];
-  assert.match(intro.content, /Client: Asha Rao/);
-  assert.match(intro.content, new RegExp(`Dashboard manager: <@${SONALI}>`));
-  assert.deepEqual(intro.allowedUserIds, [...W, SONALI]);
-  const group = await db.collection('wa_groups').findOne({ jid: '5001@g.us' });
-  assert.equal(group.dashboardManager, 'Sonali');
-  assert.deepEqual(group.accessMissing, []);
-  assert.equal(discord.calls.messages.filter((m) => /Client:/.test(m.content)).length, 1);
+  await run(deps, [msg({ conversation: 'I just got notice for login' }, { jid: '6001@g.us' })]);
+  assert.equal(discord.calls.channels.length, 0);
+  assert.equal(discord.calls.hooks[0].channelId, ONBOARDING);
+  assert.equal(discord.calls.posts[0].content, 'I just got notice for login');
+  const intro = discord.calls.messages.find((m) => /linked here/.test(m.content));
+  assert.equal(intro.channelId, ONBOARDING);
+  assert.match(intro.content, /Client: Asha Rao \(#5972\)/);
+  assert.match(intro.content, new RegExp(`CSM: <@${SUBHANGI}>`));
+  assert.deepEqual(discord.calls.grants[0], { channelId: ONBOARDING, ids: [...W, SUBHANGI] });
+  const group = await db.collection('wa_groups').findOne({ jid: '6001@g.us' });
+  assert.equal(group.channelSource, 'onboarding');
+  assert.equal(group.clientNumber, 5972);
 });
 
-test('client message pings manager and Pranjal once per burst, again after cooldown, reset by a team reply', async () => {
+test('a WhatsApp channel moves to the onboarding channel once it exists, and is never renamed there', async () => {
+  const { deps, discord, tick } = taggingSetup();
+  const jid = '6002@g.us';
+  await run(deps, [msg({ conversation: 'first' }, { jid })]);
+  const waChannel = discord.calls.channels[0].id;
+  assert.equal((await db.collection('wa_groups').findOne({ jid })).channelSource, 'whatsapp');
+
+  await linkOnboarding();
+  tick(10 * 60_000);
+  await run(deps, [msg({ conversation: 'not yet' }, { jid })]);
+  assert.equal(discord.calls.hooks.length, 1); // re-checked only every 30 min
+
+  tick(21 * 60_000);
+  await run(deps, [msg({ conversation: 'moved' }, { jid })]);
+  assert.equal(discord.calls.hooks.at(-1).channelId, ONBOARDING);
+  assert.equal(discord.calls.posts.at(-1).content, 'moved');
+  assert.match(discord.calls.messages.find((m) => m.channelId === waChannel && /now posts in/.test(m.content)).content, new RegExp(`<#${ONBOARDING}>`));
+  assert.equal(discord.calls.messages.filter((m) => /linked here/.test(m.content) && m.channelId === ONBOARDING).length, 1);
+
+  await handleGroupsUpdate([{ id: jid, subject: 'Flashfire 5972 renamed' }], deps);
+  assert.equal(discord.calls.renames.length, 0);
+});
+
+test('client message tags the CSM with Pranjal in cc, once per burst, again after cooldown, reset by a team reply', async () => {
+  await linkOnboarding();
   const { deps, discord, tick } = taggingSetup({ teamNumbers: ['918888888888'] });
-  const jid = '5002@g.us';
-  const dbg = async () => (await db.collection("wa_groups").findOne({ jid }))?.lastError;
-  const pings = () => discord.calls.messages.filter((m) => /please reply/.test(m.content));
+  const jid = '6003@g.us';
+  const pings = () => discord.calls.messages.filter((m) => /reply to this client/.test(m.content));
   await run(deps, [msg({ conversation: 'q1' }, { jid }), msg({ conversation: 'q2' }, { jid })]);
-  assert.equal(await dbg(), null);
+  assert.equal((await db.collection('wa_groups').findOne({ jid })).lastError, null);
   assert.equal(pings().length, 1);
-  assert.equal(pings()[0].content.startsWith(`<@${SONALI}> <@${PRANJAL}> please reply to this client on WhatsApp.`), true);
-  assert.deepEqual(pings()[0].allowedUserIds, [SONALI, PRANJAL]);
-  assert.match(pings()[0].content, /https:\/\/discord\.com\/channels\//);
+  assert.ok(pings()[0].content.startsWith(`<@${SUBHANGI}> please reply to this client on WhatsApp. cc <@${PRANJAL}> https://discord.com/channels/`));
+  assert.deepEqual(pings()[0].allowedUserIds, [SUBHANGI, PRANJAL]);
 
   tick(31 * 60_000);
   await run(deps, [msg({ conversation: 'still there?' }, { jid })]);
   assert.equal(pings().length, 2);
 
-  // A teammate's own number answers, so the next client message is a new burst.
   await run(deps, [msg({ conversation: 'on it' }, { jid, key: { participant: '918888888888@s.whatsapp.net' } })]);
   assert.equal((await db.collection('wa_groups').findOne({ jid })).awaitingReplySince, null);
   tick(60_000);
   await run(deps, [msg({ conversation: 'thanks' }, { jid })]);
   assert.equal(pings().length, 3);
-
-  // The company number never triggers a ping.
   await run(deps, [msg({ conversation: 'from us' }, { jid, fromMe: true })]);
   assert.equal(pings().length, 3);
 });
 
-test('missing members are reported, retried later, and a Discord failure never drops the message', async () => {
-  const { deps, discord, tick } = taggingSetup({ members: MEMBERS.filter((m) => m.user.username !== 'sonali16') });
-  const jid = '5003@g.us';
-  await run(deps, [msg({ conversation: 'hello' }, { jid })]);
-  let group = await db.collection('wa_groups').findOne({ jid });
-  assert.deepEqual(group.accessMissing, ['sonali16']);
-  assert.match(discord.calls.messages.at(-1).content, /Dashboard manager not matched: Sonali/);
+test('the CSM portal discordUserId wins; with no Discord match the ping still goes to Pranjal', async () => {
+  await db.collection('tracking_portal_users').insertOne({ email: 'subhangi@flashfirehq.com', name: 'Subhangi', discordUserId: '123450000000000001' });
+  const a = taggingSetup();
+  await run(a.deps, [msg({ conversation: 'hi' }, { jid: '6004@g.us' })]);
+  assert.ok(a.discord.calls.messages.at(-1).content.startsWith('<@123450000000000001> please reply'));
 
-  discord.listGuildMembers = async () => MEMBERS;
-  tick(31 * 60_000);
+  await db.collection('tracking_portal_users').deleteMany({});
+  const b = taggingSetup({ members: MEMBERS.filter((m) => m.user.username !== 'subhangisharma0966') });
+  await run(b.deps, [msg({ conversation: 'hello' }, { jid: '6005@g.us' })]);
+  const ping = b.discord.calls.messages.at(-1);
+  assert.equal(ping.content.split('\n')[0].startsWith(`Please reply to this client on WhatsApp. cc <@${PRANJAL}>`), true);
+  assert.match(ping.content, /CSM not found on Discord: Subhangi Sharma/);
+  assert.deepEqual((await db.collection('wa_groups').findOne({ jid: '6005@g.us' })).accessMissing, ['subhangisharma0966']);
+});
+
+test('a Discord failure while tagging never drops the mirrored message', async () => {
+  const { deps, discord } = taggingSetup();
   discord.postMessage = async () => { throw new Error('Missing Access'); };
-  await run(deps, [msg({ conversation: 'hello again' }, { jid })]);
-  group = await db.collection('wa_groups').findOne({ jid });
-  assert.deepEqual(group.accessMissing, []); // retried after the window; Sonali added this time
-  assert.equal(discord.calls.grants.at(-1).ids.includes(SONALI), true);
-  assert.match(group.lastError, /reply ping: Missing Access/);
-  assert.equal(discord.calls.posts.length, 2); // both WhatsApp messages still mirrored
+  await run(deps, [msg({ conversation: 'hello' }, { jid: '6006@g.us' })]);
+  const group = await db.collection('wa_groups').findOne({ jid: '6006@g.us' });
+  assert.match(group.lastError, /Missing Access/);
+  assert.equal(discord.calls.posts.length, 1);
 });
 
 // ── Client messages only: team detected by group membership ──

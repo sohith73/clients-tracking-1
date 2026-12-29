@@ -213,25 +213,95 @@ async function findCategory(deps) {
   return created.id;
 }
 
+const CLIENT_RECHECK_MS = 30 * 60_000;
+
 /**
- * The group's channel and webhook, created on first use. Each step is saved as soon as
- * it succeeds, so a crash or failure never leads to a second channel on retry.
+ * Matches the group to a dashboard client and, when the client has an onboarding channel,
+ * moves the group there. Re-checked every CLIENT_RECHECK_MS until it lands in an onboarding
+ * channel, so a client or channel made later is picked up. Best effort: a lookup failure
+ * keeps the current channel.
+ */
+async function routeToClient(doc, deps) {
+  if (!deps.clients) return doc;
+  if (doc.channelSource === 'onboarding' && doc.clientCheckedAt) return doc;
+  const checked = doc.clientCheckedAt ? new Date(doc.clientCheckedAt).getTime() : 0;
+  if (checked && deps.now() - checked < CLIENT_RECHECK_MS) return doc;
+
+  const groups = deps.db.collection('wa_groups');
+  let client = null;
+  try {
+    client = await deps.clients.lookup(doc.subject);
+  } catch (err) {
+    deps.logger.error(`[whatsapp] client lookup failed (${doc.jid}): ${safeError(err)}`);
+  }
+  const set = {
+    clientCheckedAt: new Date(deps.now()),
+    clientName: client?.name || null,
+    clientEmail: client?.email || null,
+    clientNumber: client?.clientNumber ?? null,
+    csmName: client?.csmName || null,
+    csmDiscordUserId: client?.csmDiscordUserId || null,
+    dashboardManager: client?.dashboardManager || null,
+  };
+  const target = client?.onboardingChannelId;
+  if (target && target !== doc.discordChannelId) {
+    let usable = false;
+    try {
+      usable = Boolean(await deps.discord.getChannel(target));
+    } catch (err) {
+      if (err?.status !== 404) throw err;
+      deps.logger.warn(`[whatsapp] onboarding channel ${target} is gone, keeping the WhatsApp channel (${doc.jid})`);
+    }
+    if (usable) {
+      const old = doc.channelSource !== 'onboarding' ? doc.discordChannelId : null;
+      Object.assign(set, { discordChannelId: target, channelSource: 'onboarding', channelName: '' });
+      await groups.updateOne({ jid: doc.jid }, { $set: set, $unset: { webhookId: '', webhookToken: '', accessVersion: '', introPostedAt: '' } });
+      if (old) {
+        try {
+          await deps.discord.postMessage(old, { content: `This WhatsApp group now posts in the client's onboarding channel <#${target}>.` });
+        } catch (err) {
+          deps.logger.warn(`[whatsapp] could not leave a moved note in ${old}: ${safeError(err)}`);
+        }
+      }
+      const next = { ...doc, ...set };
+      delete next.webhookId;
+      delete next.webhookToken;
+      delete next.accessVersion;
+      delete next.introPostedAt;
+      return next;
+    }
+  }
+  // A newly found CSM needs access to the channel: let the notifier run its setup again.
+  const csmChanged = (doc.csmName || null) !== set.csmName || (doc.csmDiscordUserId || null) !== set.csmDiscordUserId;
+  await groups.updateOne({ jid: doc.jid }, { $set: set, ...(csmChanged ? { $unset: { accessVersion: '' } } : {}) });
+  const next = { ...doc, ...set };
+  if (csmChanged) delete next.accessVersion;
+  return next;
+}
+
+/**
+ * The group's channel and webhook, created on first use. The client's onboarding channel is
+ * used when there is one; otherwise a channel under the WhatsApp category. Each step is saved
+ * as soon as it succeeds, so a crash or failure never leads to a second channel on retry.
  * Call only from the group's own queue.
  */
 export async function ensureChannel(jid, deps) {
   const groups = deps.db.collection('wa_groups');
-  const doc = await groups.findOneAndUpdate(
+  let doc = await groups.findOneAndUpdate(
     { jid },
     { $setOnInsert: { jid, enabled: true, messages: 0, createdAt: new Date(deps.now()) } },
     { upsert: true, returnDocument: 'after' },
   );
+  if (!doc.subject) {
+    const subject = (await deps.sock.groupMetadata(jid))?.subject || userPart(jid);
+    await groups.updateOne({ jid }, { $set: { subject } });
+    doc = { ...doc, subject };
+  }
+  doc = await routeToClient(doc, deps);
   if (doc.discordChannelId && doc.webhookId && doc.webhookToken) return doc;
 
-  let { subject, discordChannelId, channelName } = doc;
-  if (!subject) {
-    subject = (await deps.sock.groupMetadata(jid))?.subject || userPart(jid);
-    await groups.updateOne({ jid }, { $set: { subject } });
-  }
+  let { discordChannelId, channelName } = doc;
+  const { subject } = doc;
   if (!discordChannelId) {
     channelName = channelSlug(subject, jid);
     const channel = await deps.state.createQueue.run(async () =>
@@ -243,12 +313,12 @@ export async function ensureChannel(jid, deps) {
       }),
     );
     discordChannelId = channel.id;
-    await groups.updateOne({ jid }, { $set: { discordChannelId, channelName } });
+    await groups.updateOne({ jid }, { $set: { discordChannelId, channelName, channelSource: 'whatsapp' } });
   }
   const hook = await deps.discord.createWebhook(discordChannelId, { name: 'WhatsApp mirror' });
   const update = { webhookId: hook.id, webhookToken: deps.box.seal(hook.token) };
   await groups.updateOne({ jid }, { $set: update });
-  return { ...doc, subject, discordChannelId, channelName, ...update };
+  return { ...doc, discordChannelId, channelName, ...update };
 }
 
 /** Posts one Discord message, rebuilding a deleted webhook or channel once. */
@@ -265,7 +335,9 @@ async function post(jid, payload, deps) {
       // First try a new webhook on the same channel; if the channel is gone too, start over.
       const unset = { webhookId: '', webhookToken: '' };
       // A new channel needs its access and intro set up again.
-      if (err.code === UNKNOWN_CHANNEL || attempt > 0) Object.assign(unset, { discordChannelId: '', channelName: '', accessVersion: '', introPostedAt: '' });
+      if (err.code === UNKNOWN_CHANNEL || attempt > 0) {
+        Object.assign(unset, { discordChannelId: '', channelName: '', channelSource: '', accessVersion: '', introPostedAt: '' });
+      }
       deps.logger.warn(`[whatsapp] Discord ${err.code} for ${jid}, recreating`);
       await groups.updateOne({ jid }, { $unset: unset });
     }
@@ -364,7 +436,8 @@ async function mirrorOne(msg, parsed, deps) {
  *   sock: {groupMetadata: Function, downloadMedia: Function}, config: {guildId: string, categoryName: string, roleId?: string, botUserId?: string},
  *   me?: {id?: string, name?: string}, now: () => number, connectedAt: number|Date, logger: Console,
  *   notifier?: ReturnType<typeof import('./notify.js').createNotifier>,
- *   team?: ReturnType<typeof import('./team.js').createTeamDetector>}} deps
+ *   team?: ReturnType<typeof import('./team.js').createTeamDetector>,
+ *   clients?: ReturnType<typeof import('./clientLookup.js').createClientLookup>}} deps
  */
 export async function handleUpsert({ messages, type }, deps) {
   if (type !== 'notify' && type !== 'append') return;
@@ -399,7 +472,10 @@ export async function handleGroupsUpdate(updates, deps) {
     chatQueue(deps.state, u.id).run(async () => {
       const doc = await groups.findOne({ jid: u.id });
       if (!doc) return;
-      await groups.updateOne({ jid: u.id }, { $set: { subject: u.subject } });
+      // A new name can point at a different client number, so match again on the next message.
+      await groups.updateOne({ jid: u.id }, { $set: { subject: u.subject }, $unset: { clientCheckedAt: '' } });
+      // The onboarding bot owns the name of a client's onboarding channel.
+      if (doc.channelSource === 'onboarding') return;
       const slug = channelSlug(u.subject, u.id);
       if (!doc.discordChannelId || slug === doc.channelName) return;
       try {
