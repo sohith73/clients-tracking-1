@@ -195,3 +195,54 @@ test('renameChannel PATCHes only the name', async () => {
   assert.deepEqual(calls[0].body, { name: '5810-sohith-executive-usa' });
   await assert.rejects(async () => api.renameChannel('../x', 'a'), TypeError);
 });
+
+function rawSetup(responses) {
+  const calls = [];
+  const queue = [...responses];
+  const fetchImpl = async (url, init) => {
+    calls.push({ url, init });
+    const next = queue.length > 1 ? queue.shift() : queue[0];
+    return typeof next === 'function' ? next() : next;
+  };
+  const api = createDiscordApi({ token: TOKEN, fetchImpl, sleep: async () => {}, logger: { warn() {} } });
+  return { api, calls };
+}
+
+test('createWebhook posts the name; createCategory passes overwrites', async () => {
+  const { api, calls } = setup([res(200, { id: '1' })]);
+  await api.createWebhook('12345678', { name: 'mirror' });
+  await api.createCategory('12345678', { name: 'WhatsApp', permissionOverwrites: [{ id: '12345678', type: 0, allow: '0', deny: '1024' }] });
+  assert.ok(calls[0].url.endsWith('/channels/12345678/webhooks'));
+  assert.deepEqual(calls[0].body, { name: 'mirror' });
+  assert.equal(calls[1].body.permission_overwrites[0].deny, '1024');
+});
+
+test('executeWebhook sends multipart with no mentions and no bot token', async () => {
+  const { api, calls } = rawSetup([res(200, { id: '9' })]);
+  await api.executeWebhook('12345678', 'hook-secret', {
+    content: '@everyone hi', username: 'A (WhatsApp)', files: [{ name: 'a.txt', data: Buffer.from('abc'), contentType: 'text/plain' }],
+  });
+  const [{ url, init }] = calls;
+  assert.ok(url.endsWith('/webhooks/12345678/hook-secret?wait=true'));
+  assert.equal(init.headers.Authorization, undefined);
+  assert.equal(init.headers['Content-Type'], undefined);
+  assert.deepEqual(JSON.parse(init.body.get('payload_json')), { allowed_mentions: { parse: [] }, content: '@everyone hi', username: 'A (WhatsApp)' });
+  assert.equal(await init.body.get('files[0]').text(), 'abc');
+  assert.equal(init.body.get('files[0]').name, 'a.txt');
+});
+
+test('executeWebhook retries 429 but never a network error or 5xx, and hides the webhook token', async () => {
+  const limited = rawSetup([res(429, { retry_after: 0.01 }), res(200, { id: '9' })]);
+  await limited.api.executeWebhook('12345678', 'hook-secret', { content: 'x' });
+  assert.equal(limited.calls.length, 2);
+
+  for (const response of [() => { throw new Error('reset while calling hook-secret'); }, res(502, 'bad hook-secret')]) {
+    const { api, calls } = rawSetup([response]);
+    await assert.rejects(api.executeWebhook('12345678', 'hook-secret', { content: 'x' }), (err) => {
+      assert.ok(!err.message.includes('hook-secret'));
+      assert.ok(!String(err.path).includes('hook-secret'));
+      return true;
+    });
+    assert.equal(calls.length, 1);
+  }
+});

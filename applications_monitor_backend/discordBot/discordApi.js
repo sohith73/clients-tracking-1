@@ -71,7 +71,14 @@ export function createDiscordApi({
   if (!token || typeof token !== 'string') throw new Error('Discord bot token is required');
   if (typeof fetchImpl !== 'function') throw new Error('fetch implementation is required');
 
-  async function request(method, path, { body, query } = {}) {
+  /**
+   * `body` may be a plain object (sent as JSON) or a FormData (multipart).
+   * `label` replaces `path` in errors and logs when the path itself holds a secret (webhook token).
+   * `secrets` are redacted from errors next to the bot token.
+   * `retryUnsafe: false` stops retries after network errors and 5xx, where the request may already have been applied.
+   */
+  async function request(method, path, { body, query, auth = true, label = path, secrets = [], retryUnsafe = true } = {}) {
+    const redact = (s) => [token, ...secrets].reduce((out, secret) => out.replaceAll(secret, '[redacted]'), s);
     let url = `${baseUrl}${path}`;
     if (query) {
       const qs = new URLSearchParams();
@@ -80,11 +87,13 @@ export function createDiscordApi({
       if (s) url += `?${s}`;
     }
     const headers = {
-      Authorization: `Bot ${token}`,
+      ...(auth ? { Authorization: `Bot ${token}` } : {}),
       'User-Agent': 'FlashfireOnboardingBot (internal, 1.0)',
     };
     const init = { method, headers };
-    if (body !== undefined) {
+    if (body instanceof FormData) {
+      init.body = body; // fetch sets the multipart boundary itself
+    } else if (body !== undefined) {
       headers['Content-Type'] = 'application/json';
       init.body = JSON.stringify(body);
     }
@@ -95,11 +104,11 @@ export function createDiscordApi({
         res = await fetchImpl(url, init);
       } catch (err) {
         // Network failure: retry like a 5xx, then surface a safe error.
-        if (attempt < maxRetries) {
+        if (retryUnsafe && attempt < maxRetries) {
           await sleep(500 * 2 ** attempt);
           continue;
         }
-        throw new DiscordApiError(`Discord ${method} ${path} network error: ${truncate(String(err?.message || err), 120).replaceAll(token, '[redacted]')}`, { status: 0, path });
+        throw new DiscordApiError(`Discord ${method} ${label} network error: ${redact(truncate(String(err?.message || err), 120))}`, { status: 0, path: label });
       }
 
       if (res.status === 204) return null;
@@ -115,7 +124,7 @@ export function createDiscordApi({
       if (res.ok) return json;
 
       const code = json && typeof json.code === 'number' ? json.code : null;
-      const safeBody = truncate(text, 300).replaceAll(token, '[redacted]');
+      const safeBody = redact(truncate(text, 300));
 
       if (res.status === 429) {
         let retryAfterMs = null;
@@ -126,22 +135,22 @@ export function createDiscordApi({
         }
         if (retryAfterMs === null) retryAfterMs = 1000;
         if (attempt < maxRetries) {
-          logger?.warn?.(`[discord] 429 on ${method} ${path}, waiting ${retryAfterMs}ms`);
+          logger?.warn?.(`[discord] 429 on ${method} ${label}, waiting ${retryAfterMs}ms`);
           await sleep(retryAfterMs);
           continue;
         }
-        throw new DiscordApiError(`Discord ${method} ${path} rate limited after ${maxRetries} retries: ${safeBody}`, { status: 429, code, retryAfterMs, path });
+        throw new DiscordApiError(`Discord ${method} ${label} rate limited after ${maxRetries} retries: ${safeBody}`, { status: 429, code, retryAfterMs, path: label });
       }
 
       if (res.status >= 500) {
-        if (attempt < maxRetries) {
+        if (retryUnsafe && attempt < maxRetries) {
           await sleep(500 * 2 ** attempt);
           continue;
         }
-        throw new DiscordApiError(`Discord ${method} ${path} failed with ${res.status}: ${safeBody}`, { status: res.status, code, path });
+        throw new DiscordApiError(`Discord ${method} ${label} failed with ${res.status}: ${safeBody}`, { status: res.status, code, path: label });
       }
 
-      throw new DiscordApiError(`Discord ${method} ${path} failed with ${res.status}: ${safeBody}`, { status: res.status, code, path });
+      throw new DiscordApiError(`Discord ${method} ${label} failed with ${res.status}: ${safeBody}`, { status: res.status, code, path: label });
     }
   }
 
@@ -180,9 +189,48 @@ export function createDiscordApi({
     },
 
     /** Channel category (type 4). Needs Manage Channels. */
-    async createCategory(guildId, { name } = {}) {
+    async createCategory(guildId, { name, permissionOverwrites } = {}) {
       assertId(guildId, 'guild id');
-      return request('POST', `/guilds/${enc(guildId)}/channels`, { body: { name: truncate(String(name ?? ''), 100), type: 4 } });
+      const body = { name: truncate(String(name ?? ''), 100), type: 4 };
+      if (Array.isArray(permissionOverwrites) && permissionOverwrites.length) body.permission_overwrites = permissionOverwrites;
+      return request('POST', `/guilds/${enc(guildId)}/channels`, { body });
+    },
+
+    /** Incoming webhook for one channel. Needs Manage Webhooks. */
+    async createWebhook(channelId, { name } = {}) {
+      assertId(channelId, 'channel id');
+      return request('POST', `/channels/${enc(channelId)}/webhooks`, { body: { name: truncate(String(name ?? ''), 80) } });
+    },
+
+    /**
+     * Posts through a webhook, with optional files as multipart. Never pings anyone.
+     * Only 429 is retried: after a network error or 5xx the message may already be posted.
+     * @param {string} webhookId
+     * @param {string} webhookToken secret, never appears in errors
+     * @param {{content?: string, username?: string, avatarUrl?: string, files?: Array<{name: string, data: Buffer, contentType?: string}>}} [message]
+     * @param {{wait?: boolean}} [opts] wait=true returns the created message
+     */
+    async executeWebhook(webhookId, webhookToken, { content, username, avatarUrl, files } = {}, { wait = true } = {}) {
+      assertId(webhookId, 'webhook id');
+      if (typeof webhookToken !== 'string' || !/^[\w.-]+$/.test(webhookToken)) throw new TypeError('Invalid Discord webhook token');
+      const payload = { allowed_mentions: { parse: [] } };
+      if (content) payload.content = truncate(String(content), 2000);
+      if (username) payload.username = truncate(String(username), 80);
+      if (avatarUrl) payload.avatar_url = avatarUrl;
+      let body = payload;
+      if (files?.length) {
+        body = new FormData();
+        body.append('payload_json', JSON.stringify(payload));
+        files.forEach((f, i) => body.append(`files[${i}]`, new Blob([f.data], { type: f.contentType || 'application/octet-stream' }), f.name));
+      }
+      return request('POST', `/webhooks/${enc(webhookId)}/${enc(webhookToken)}`, {
+        body,
+        query: { wait },
+        auth: false,
+        label: `/webhooks/${webhookId}/:token`,
+        secrets: [webhookToken],
+        retryUnsafe: false,
+      });
     },
 
     async getChannel(channelId) {

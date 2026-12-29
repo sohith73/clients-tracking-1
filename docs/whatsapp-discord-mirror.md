@@ -1,0 +1,83 @@
+# WhatsApp group to Discord mirror
+
+## What it does
+An admin links one dedicated company WhatsApp number to the backend, the same way WhatsApp Web is linked.
+Every new message in every WhatsApp group that number belongs to is copied to Discord.
+Each group gets its own private text channel, and messages are posted through a per channel webhook so the sender's name shows.
+Attachments are uploaded to Discord as files.
+
+The mirror is read only.
+It never sends a WhatsApp message, never marks anything as read and does not show the number as online.
+Only new messages are copied: history sync and messages older than the connection are ignored.
+One to one chats, statuses and newsletters are ignored.
+Edits, deletions and reactions are not mirrored.
+
+Code lives in `applications_monitor_backend/whatsappMirror/`.
+
+## Environment variables
+| Name | Required | Purpose |
+| --- | --- | --- |
+| `WHATSAPP_MIRROR_ENABLED` | yes | Must be exactly `true`, otherwise the feature is off and connect answers 503. |
+| `WHATSAPP_AUTH_SECRET` | yes | At least 32 random characters. Encrypts the session keys and webhook tokens in MongoDB. |
+| `DISCORD_BOT_TOKEN` | yes | Shared with the onboarding bot. |
+| `DISCORD_GUILD_ID` | yes | Shared with the onboarding bot. |
+| `DISCORD_APPLICATION_ID` | strongly advised | Gives the bot itself access to the private channels it creates. |
+| `DISCORD_WHATSAPP_CATEGORY_NAME` | no | Category name, default `WhatsApp`. |
+| `DISCORD_WHATSAPP_ROLE_ID` | no | Role that can read the mirrored channels. |
+
+Without `DISCORD_WHATSAPP_ROLE_ID` only server administrators can see the channels.
+Without `DISCORD_APPLICATION_ID` the bot needs the Administrator permission, because the channels are hidden from everyone else.
+If you change `WHATSAPP_AUTH_SECRET`, log out and link the number again.
+Webhook tokens sealed with the old secret also become unreadable, so clear `webhookId` and `webhookToken` in `wa_groups`.
+
+## Discord bot permissions
+The bot needs View Channels, Send Messages, Read Message History, Manage Channels, Manage Webhooks and Manage Roles (for the permission overwrites).
+
+## Hosting
+Run one instance that stays awake all the time.
+A host that sleeps when idle, such as the Render free tier, drops the WhatsApp connection, and messages can be lost.
+Only one process may connect at a time, which a lease in the `wa_locks` collection enforces.
+During a deploy the new instance waits until the old one releases the lease.
+Messages that arrive while the server is down are not copied after a restart.
+
+## Ban risk
+This uses an unofficial WhatsApp Web client (Baileys), which WhatsApp's terms do not allow, and the number can be banned.
+Use a dedicated company number that you can afford to lose.
+Never use it to send messages, broadcast or add people.
+Keep the phone active and charged, because WhatsApp unlinks devices when the phone stays offline for about two weeks.
+Tell group members that their messages are copied to Discord.
+
+## Limits
+Attachments over the Discord upload cap (DISCORD_WHATSAPP_MAX_UPLOAD_MB, default 10 MB, the limit for a server without boosts) are replaced by a note with the file name and size.
+A Discord server without boosts may refuse smaller files (around 10 MiB), and then only the text and a note are posted.
+View once media is not delivered to linked devices, so only a note is posted.
+A Discord server holds at most 500 channels, and a category at most 50.
+When a category is full the mirror creates `WhatsApp 2`, `WhatsApp 3` and so on.
+A message whose post failed is marked `failed` and is not retried automatically.
+
+## How to log in
+1. Set the environment variables and restart the backend.
+2. Sign in to the portal as an admin and open the WhatsApp page.
+3. Press connect.
+4. On the phone open WhatsApp, then Linked devices, then Link a device, and scan the QR code.
+5. Or choose pairing code, enter the number with its country code, and type the code on the phone under Link with phone number instead.
+
+Logging out from the page removes the stored session.
+
+## API
+All routes are under `/api/whatsapp` and need an admin session.
+
+| Route | Purpose |
+| --- | --- |
+| `GET /status` | State, QR code, connected account and today's counts (IST day). |
+| `POST /connect` | Start connecting. |
+| `POST /pairing-code` | Body `{ "phone": "..." }`, returns a pairing code. |
+| `POST /logout` | Unlink and delete the stored session. |
+| `GET /groups` | Mirrored groups with their Discord channel. |
+| `PATCH /groups/:jid` | Body `{ "enabled": false }` pauses one group. |
+
+## Data
+`wa_auth` and `wa_auth_keys` hold the encrypted session.
+`wa_groups` maps each group to its channel.
+`wa_mirrored` records one row per message to prevent duplicates, without message text.
+`wa_locks` holds the connection lease.
