@@ -10,6 +10,7 @@ import {
   createNotifier, parseHandles, parseManagerMap, parseNumbers,
 } from './notify.js';
 import { createMirrorState, ensureMirrorIndexes, handleGroupsUpdate, handleUpsert } from './mirror.js';
+import { createClientLookup } from './clientLookup.js';
 import { createWhatsappRouter } from './routes.js';
 import { DEFAULT_MIN_GROUPS, createTeamDetector } from './team.js';
 import { createSecretBox } from './secretBox.js';
@@ -75,6 +76,8 @@ function getSession() {
         manualNumbers: parseNumbers(process.env.WHATSAPP_TEAM_NUMBERS),
       });
 
+  const clients = createClientLookup({ db: getDb() });
+
   session = createSession({
     enabled,
     configError,
@@ -100,6 +103,7 @@ function getSession() {
         config,
         notifier,
         team,
+        clients,
         me,
         connectedAt: since,
         now: () => Date.now(),

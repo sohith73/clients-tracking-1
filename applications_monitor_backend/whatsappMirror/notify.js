@@ -2,14 +2,16 @@
  * Who gets pulled into each mirrored WhatsApp channel, and who is pinged when a client writes.
  *
  * - Watchers (the core team) get access to every channel and are tagged once when it is set up.
- * - The client's dashboard manager is found by matching the group subject to a client name,
- *   then mapped to a Discord username ("sonali" -> sonali16), and gets access too.
- * - When a client message arrives, the manager and the reply pings (Pranjal) are tagged with
- *   "please reply to this client on WhatsApp", once per unanswered burst, again after the cooldown.
+ * - The client's CSM (see clientLookup.js) is mapped to a Discord user ("sonali" -> sonali16)
+ *   and gets access too.
+ * - When a client message arrives, the CSM is tagged with "please reply to this client on WhatsApp"
+ *   and the reply pings (Pranjal) are cc'd, once per unanswered burst, again after the cooldown.
  *   A message from the company number (or a listed team number) counts as the reply.
  *
  * Discord usernames are resolved to user IDs from the guild member list. A raw numeric ID works too.
  */
+
+import { resolveCsmDiscordId } from '../discordBot/csmMatch.js';
 
 export const DEFAULT_WATCHERS = ['sohith73', 'ajrocks5711', 'adit89917', 'pranjal_2001', 'pranav_112299'];
 export const DEFAULT_REPLY_PINGS = ['pranjal_2001'];
@@ -20,7 +22,6 @@ export const DEFAULT_MANAGERS = [
 export const DEFAULT_PING_COOLDOWN_MS = 30 * 60_000;
 
 const MEMBER_TTL_MS = 30 * 60_000;
-const CLIENT_TTL_MS = 10 * 60_000;
 /** How long to wait before retrying a setup that could not resolve everyone. */
 const SETUP_RETRY_MS = 30 * 60_000;
 const ID_RE = /^\d{5,25}$/;
@@ -70,27 +71,6 @@ export function resolveHandle(handle, members) {
   return hits.length === 1 ? hits[0].user.id : null;
 }
 
-/**
- * The client whose full name appears in the group subject ("Flashfire x Asha Rao" -> Asha Rao).
- * A shorter name inside a longer one ("Asha" in "Asha Rao") gives way to the longer one;
- * two different clients in one subject return null rather than a guess.
- */
-export function matchClient(subject, users) {
-  const words = new Set(normalize(subject).split(' ').filter(Boolean));
-  if (!words.size) return null;
-  const hits = [];
-  for (const u of users || []) {
-    const tokens = normalize(u?.name).split(' ').filter(Boolean);
-    if (!tokens.length) continue;
-    // A one-word name must be long enough not to hit common words.
-    if (tokens.length === 1 && tokens[0].length < 4) continue;
-    if (tokens.every((t) => words.has(t))) hits.push({ u, tokens });
-  }
-  const kept = hits.filter((h) => !hits.some((o) => o.tokens.length > h.tokens.length && h.tokens.every((t) => o.tokens.includes(t))));
-  const names = new Set(kept.map((h) => h.tokens.join(' ')));
-  return names.size === 1 ? kept[0].u : null;
-}
-
 /** "Sonali Gupta" -> sonali16 using the manager map, or null. */
 export function managerHandle(managerName, managers) {
   const words = normalize(managerName).split(' ').filter(Boolean);
@@ -131,18 +111,6 @@ export function createNotifier({ db, discord, logger = console, now = () => Date
     return members;
   }
 
-  let clients = null;
-  let clientsAt = 0;
-  async function clientList() {
-    if (clients && now() - clientsAt < CLIENT_TTL_MS) return clients;
-    clients = await db
-      .collection('users')
-      .find({ dashboardManager: { $exists: true, $nin: [null, '', ' '] } }, { projection: { name: 1, email: 1, dashboardManager: 1 } })
-      .toArray();
-    clientsAt = now();
-    return clients;
-  }
-
   /** Resolves handles to IDs, reporting the ones that are not in the guild. */
   async function resolveAll(handles) {
     const list = await guildMembers();
@@ -156,25 +124,22 @@ export function createNotifier({ db, discord, logger = console, now = () => Date
     return { ids: [...new Set(ids)], missing };
   }
 
-  /** Client and manager for the group, matched once and kept on the group document. */
-  async function clientFor(group) {
-    if (group.clientMatchedAt) return group;
-    const client = matchClient(group.subject, await clientList());
-    const set = {
-      clientMatchedAt: new Date(now()),
-      clientName: client?.name || null,
-      clientEmail: client?.email || null,
-      dashboardManager: client?.dashboardManager?.trim() || null,
-    };
-    await groups().updateOne({ jid: group.jid }, { $set: set });
-    return { ...group, ...set };
-  }
-
+  /**
+   * The client's CSM as a Discord user. In order: the portal user's discordUserId, the name map
+   * (Sonali -> sonali16, Subhangi -> subhangisharma0966), then a unique name match in the server.
+   * The CSM comes from onboardingjobs; the dashboard manager is the fallback when there is none.
+   */
   async function managerId(group) {
-    const handle = managerHandle(group.dashboardManager, managers);
-    if (!handle) return { id: null, handle: null };
-    const { ids } = await resolveAll([handle]);
-    return { id: ids[0] || null, handle };
+    if (group.csmDiscordUserId) return { id: group.csmDiscordUserId, handle: null, name: group.csmName };
+    const name = group.csmName || group.dashboardManager || '';
+    if (!name) return { id: null, handle: null, name: null };
+    const handle = managerHandle(name, managers);
+    if (handle) {
+      const { ids } = await resolveAll([handle]);
+      return { id: ids[0] || null, handle, name };
+    }
+    const byName = resolveCsmDiscordId({ portalUser: null, members: await guildMembers(), fallbackName: name });
+    return { id: byName.userId, handle: null, name };
   }
 
   /**
@@ -187,7 +152,7 @@ export function createNotifier({ db, discord, logger = console, now = () => Date
     const checked = groupDoc.accessCheckedAt ? new Date(groupDoc.accessCheckedAt).getTime() : 0;
     if (groupDoc.accessVersion && now() - checked < SETUP_RETRY_MS) return groupDoc;
 
-    const group = await clientFor(groupDoc);
+    const group = groupDoc;
     const watch = await resolveAll(watchers);
     const manager = await managerId(group);
     const ids = [...new Set([...watch.ids, manager.id].filter(Boolean))];
@@ -195,10 +160,13 @@ export function createNotifier({ db, discord, logger = console, now = () => Date
 
     if (ids.length) await discord.grantChannelAccess(group.discordChannelId, ids);
     if (!group.introPostedAt && ids.length) {
+      const client = group.clientName
+        ? `${group.clientName}${group.clientNumber ? ` (#${group.clientNumber})` : ''}`
+        : 'not matched to a dashboard client';
       const lines = [
-        `New WhatsApp group mirrored here: **${group.subject || group.jid}**`,
-        group.clientName ? `Client: ${group.clientName}` : 'Client: not matched to a dashboard client',
-        manager.id ? `Dashboard manager: ${mention(manager.id)}` : `Dashboard manager: ${group.dashboardManager || 'unknown'}`,
+        `WhatsApp group linked here: **${group.subject || group.jid}**`,
+        `Client: ${client}`,
+        manager.id ? `CSM: ${mention(manager.id)}` : `CSM: ${manager.name || 'unknown'} (not found on Discord)`,
         `Team: ${watch.ids.map(mention).join(' ')}`,
       ];
       await discord.postMessage(group.discordChannelId, { content: lines.join('\n'), allowedUserIds: ids });
@@ -236,13 +204,15 @@ export function createNotifier({ db, discord, logger = console, now = () => Date
     const waiting = Boolean(groupDoc.awaitingReplySince);
     if (waiting && at - lastPing < cooldownMs) return;
 
-    const group = await clientFor(groupDoc);
+    const group = groupDoc;
     const manager = await managerId(group);
-    const pings = await resolveAll(replyPings);
-    const ids = [...new Set([manager.id, ...pings.ids].filter(Boolean))];
+    const cc = (await resolveAll(replyPings)).ids.filter((id) => id !== manager.id);
+    const ids = [...new Set([manager.id, ...cc].filter(Boolean))];
     const link = discordMessageId ? ` https://discord.com/channels/${config.guildId}/${group.discordChannelId}/${discordMessageId}` : '';
-    const note = manager.id ? '' : `\n(Dashboard manager not matched${group.dashboardManager ? `: ${group.dashboardManager}` : ''})`;
-    const content = `${ids.map(mention).join(' ')} please reply to this client on WhatsApp.${link}${note}`.trim();
+    const who = manager.id ? `${mention(manager.id)} please` : 'Please';
+    const ccLine = cc.length ? ` cc ${cc.map(mention).join(' ')}` : '';
+    const note = manager.id ? '' : `\n(CSM not found on Discord${manager.name ? `: ${manager.name}` : ''})`;
+    const content = `${who} reply to this client on WhatsApp.${ccLine}${link}${note}`;
     await discord.postMessage(group.discordChannelId, { content, allowedUserIds: ids });
     await groups().updateOne(
       { jid: group.jid },
