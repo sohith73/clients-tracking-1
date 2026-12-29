@@ -264,7 +264,8 @@ async function post(jid, payload, deps) {
       if (!gone || attempt > 1) throw err;
       // First try a new webhook on the same channel; if the channel is gone too, start over.
       const unset = { webhookId: '', webhookToken: '' };
-      if (err.code === UNKNOWN_CHANNEL || attempt > 0) Object.assign(unset, { discordChannelId: '', channelName: '' });
+      // A new channel needs its access and intro set up again.
+      if (err.code === UNKNOWN_CHANNEL || attempt > 0) Object.assign(unset, { discordChannelId: '', channelName: '', accessVersion: '', introPostedAt: '' });
       deps.logger.warn(`[whatsapp] Discord ${err.code} for ${jid}, recreating`);
       await groups.updateOne({ jid }, { $unset: unset });
     }
@@ -304,7 +305,18 @@ async function mirrorOne(msg, parsed, deps) {
       await mirrored.updateOne(key, { $set: { status: 'skipped' } });
       return;
     }
-    await ensureChannel(jid, deps);
+    const channelGroup = await ensureChannel(jid, deps);
+    const notify = async (label, fn) => {
+      if (!deps.notifier) return;
+      try {
+        await fn(deps.notifier);
+      } catch (err) {
+        // Tagging is best effort: the message itself is already handled.
+        deps.logger.error(`[whatsapp] ${label} failed (${jid}): ${safeError(err)}`);
+        await groups.updateOne({ jid }, { $set: { lastError: `${label}: ${safeError(err)}` } });
+      }
+    };
+    await notify('channel access', (n) => n.ensureAccess(channelGroup));
 
     const attachment = parsed.media ? await loadAttachment(msg, parsed.media, deps) : {};
     const text = [quoteLine(parsed.context, deps), parsed.text, attachment.note].filter(Boolean).join('\n');
@@ -331,6 +343,7 @@ async function mirrorOne(msg, parsed, deps) {
       $set: { status: attachment.error ? 'failed' : 'sent', discordMessageId: first?.id || null, ...(attachment.error ? { error: attachment.error } : {}) },
     });
     await groups.updateOne({ jid }, { $inc: { messages: 1 }, $set: { lastMessageAt: at, lastError: attachment.error || null } });
+    await notify('reply ping', async (n) => n.onMessage(msg, await groups.findOne({ jid }), first?.id));
   } catch (err) {
     const error = safeError(err);
     deps.logger.error(`[whatsapp] mirror failed (${jid} ${msg.key.id}): ${error}`);
@@ -343,7 +356,8 @@ async function mirrorOne(msg, parsed, deps) {
  * @param {{messages: object[], type: string}} upsert Baileys `messages.upsert` payload
  * @param {{db: object, discord: object, box: object, state: ReturnType<typeof createMirrorState>,
  *   sock: {groupMetadata: Function, downloadMedia: Function}, config: {guildId: string, categoryName: string, roleId?: string, botUserId?: string},
- *   me?: {id?: string, name?: string}, now: () => number, connectedAt: number|Date, logger: Console}} deps
+ *   me?: {id?: string, name?: string}, now: () => number, connectedAt: number|Date, logger: Console,
+ *   notifier?: ReturnType<typeof import('./notify.js').createNotifier>}} deps
  */
 export async function handleUpsert({ messages, type }, deps) {
   if (type !== 'notify' && type !== 'append') return;
