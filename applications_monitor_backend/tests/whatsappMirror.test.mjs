@@ -509,9 +509,11 @@ const { createClientLookup, matchClient, numbersInSubject } = await import('../w
 const MEMBERS = [
   ['111111111111111111', 'sohith73'], ['222222222222222222', 'ajrocks5711'], ['333333333333333333', 'adit_89917'],
   ['444444444444444444', 'pranjal_2001'], ['555555555555555555', 'pranav_112299'],
-  ['666666666666666666', 'sonali16'], ['777777777777777777', 'subhangisharma0966'],
+  ['666666666666666666', 'sonali16'], ['777777777777777777', 'subhangisharma0966'], ['888888888888888888', 'sarah_ali'],
 ].map(([id, username]) => ({ user: { id, username } }));
-const W = MEMBERS.slice(0, 5).map((m) => m.user.id);
+// sohith73 is in the server but no longer a default watcher.
+const W = MEMBERS.slice(1, 5).map((m) => m.user.id);
+const SARAH = '888888888888888888';
 const SUBHANGI = '777777777777777777';
 const PRANJAL = '444444444444444444';
 const ONBOARDING = '990000000000005972';
@@ -659,9 +661,25 @@ test('the CSM portal discordUserId wins; with no Discord match the ping still go
   const b = taggingSetup({ members: MEMBERS.filter((m) => m.user.username !== 'subhangisharma0966') });
   await run(b.deps, [msg({ conversation: 'hello' }, { jid: '6005@g.us' })]);
   const ping = b.discord.calls.messages.at(-1);
-  assert.equal(ping.content.split('\n')[0].startsWith(`Please reply to this client on WhatsApp. cc <@${PRANJAL}>`), true);
+  assert.equal(ping.content.split('\n')[0].startsWith(`<@${PRANJAL}> please reply to this client on WhatsApp.`), true);
   assert.match(ping.content, /CSM not found on Discord: Subhangi Sharma/);
   assert.deepEqual((await db.collection('wa_groups').findOne({ jid: '6005@g.us' })).accessMissing, ['subhangisharma0966']);
+});
+
+test('an excluded CSM (Sarah) is never tagged: Pranjal is asked directly', async () => {
+  await db.collection('onboardingjobs').updateOne({ clientEmail: 'asha@example.com' }, { $set: { csmName: 'Sara Ali', csmEmail: 'sara@flashfirehq.com' } });
+  await db.collection('tracking_portal_users').insertOne({ email: 'sara@flashfirehq.com', name: 'Sara Ali', discordUserId: SARAH });
+  await linkOnboarding();
+  const { deps, discord } = taggingSetup();
+  await run(deps, [msg({ conversation: 'Should I put my linkedin from my previous email?' }, { jid: '6007@g.us' })]);
+  const intro = discord.calls.messages.find((m) => /linked here/.test(m.content));
+  assert.match(intro.content, /CSM: Sara Ali \(not tagged for WhatsApp\)/);
+  assert.equal(intro.allowedUserIds.includes(SARAH), false);
+  assert.equal(intro.content.includes('111111111111111111'), false); // sohith73 not tagged
+  const ping = discord.calls.messages.at(-1);
+  assert.equal(ping.content.startsWith(`<@${PRANJAL}> please reply to this client on WhatsApp. https://discord.com/channels/`), true);
+  assert.equal(ping.content.includes('CSM not found'), false);
+  assert.deepEqual(ping.allowedUserIds, [PRANJAL]);
 });
 
 test('a Discord failure while tagging never drops the mirrored message', async () => {

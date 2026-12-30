@@ -6,7 +6,7 @@ import { createDiscordApi } from '../discordBot/discordApi.js';
 import { createAuthStore } from './authStore.js';
 import { createLock } from './lock.js';
 import {
-  DEFAULT_MANAGERS, DEFAULT_PING_COOLDOWN_MS, DEFAULT_REPLY_PINGS, DEFAULT_WATCHERS,
+  DEFAULT_EXCLUDED, DEFAULT_MANAGERS, DEFAULT_PING_COOLDOWN_MS, DEFAULT_REPLY_PINGS, DEFAULT_WATCHERS,
   createNotifier, parseHandles, parseManagerMap, parseNumbers,
 } from './notify.js';
 import { createMirrorState, ensureMirrorIndexes, handleGroupsUpdate, handleUpsert } from './mirror.js';
@@ -61,6 +61,10 @@ function getSession() {
           watchers: parseHandles(process.env.DISCORD_WHATSAPP_WATCHERS, DEFAULT_WATCHERS),
           replyPings: parseHandles(process.env.DISCORD_WHATSAPP_REPLY_PINGS, DEFAULT_REPLY_PINGS),
           managers: parseManagerMap(process.env.DISCORD_WHATSAPP_MANAGERS, DEFAULT_MANAGERS),
+          // "none" clears the list.
+          excluded: process.env.DISCORD_WHATSAPP_EXCLUDED_CSMS === 'none'
+            ? []
+            : parseHandles(process.env.DISCORD_WHATSAPP_EXCLUDED_CSMS, DEFAULT_EXCLUDED),
           teamNumbers: parseNumbers(process.env.WHATSAPP_TEAM_NUMBERS),
           pingCooldownMs: pingMinutes > 0 ? pingMinutes * 60_000 : DEFAULT_PING_COOLDOWN_MS,
         },
