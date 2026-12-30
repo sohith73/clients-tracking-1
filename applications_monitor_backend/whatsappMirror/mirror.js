@@ -7,6 +7,7 @@ import { extractMessageContent, getContentType } from 'baileys';
 import { slugify } from '../discordBot/channelPlacement.js';
 import { CHANNEL_VIEWER_PERMS, VIEW_CHANNEL } from '../discordBot/discordApi.js';
 import { createSerialQueue } from '../discordBot/sweepRunner.js';
+import { recordHistory } from './aiDraft.js';
 
 // Discord's per-file cap: 10 MiB on a server without boosts, more with boosts.
 // Set DISCORD_WHATSAPP_MAX_UPLOAD_MB to match the server.
@@ -56,6 +57,7 @@ export async function ensureMirrorIndexes(db) {
   await db.collection('wa_mirrored').createIndex({ chatJid: 1, msgId: 1 }, { unique: true });
   await db.collection('wa_mirrored').createIndex({ createdAt: 1, status: 1 });
   await db.collection('wa_groups').createIndex({ jid: 1 }, { unique: true });
+  await db.collection('wa_groups').createIndex({ pingDueAt: 1 }, { sparse: true });
 }
 
 /** protobuf int64 fields arrive as numbers or Long objects. */
@@ -388,7 +390,21 @@ async function mirrorOne(msg, parsed, deps) {
       }
     };
     // Only client messages go to Discord. A team message still counts as the reply.
-    if (deps.team && (await deps.team.isTeam(msg, deps.sock.fetchAllGroups))) {
+    const team = deps.team
+      ? await deps.team.isTeam(msg, deps.sock.fetchAllGroups)
+      : Boolean(msg.key.fromMe || deps.notifier?.isTeam?.(msg));
+    // Both sides are kept as text so the AI draft sees the whole conversation.
+    const label = parsed.media ? `[${MEDIA_TYPES[parsed.media.type].label}]` : '';
+    await recordHistory(deps.db, {
+      jid,
+      msgId: msg.key.id,
+      at: toNumber(msg.messageTimestamp) * 1000 || deps.now(),
+      team,
+      sender: team ? '' : senderName(msg, deps),
+      text: [label, parsed.text].filter(Boolean).join(' '),
+      quote: quoteLine(parsed.context, deps).replace(/^> replying to /, ''),
+    }, deps.logger);
+    if (team && deps.team) {
       await mirrored.updateOne(key, { $set: { status: 'skipped', reason: 'team' } });
       await notify('reply ping', async (n) => n.onMessage(msg, await groups.findOne({ jid }), null, { team: true }));
       return;

@@ -29,6 +29,13 @@ Code lives in `applications_monitor_backend/whatsappMirror/`.
 | `DISCORD_WHATSAPP_MANAGERS` | no | CSM name to Discord username. Default `sonali:sonali16,subhangi:subhangisharma0966`. |
 | `DISCORD_WHATSAPP_EXCLUDED_CSMS` | no | CSMs never tagged for WhatsApp, as usernames or IDs. Their clients' pings go to the reply pings. Default `sarah_ali`; `none` clears it. |
 | `DISCORD_WHATSAPP_PING_COOLDOWN_MIN` | no | Minutes before an unanswered client is pinged again. Default 30. |
+| `DISCORD_WHATSAPP_PING_DELAY_MIN` | no | Quiet minutes after the client's latest message before the CSM is tagged. Default 5. |
+| `DISCORD_WHATSAPP_PING_MAX_DELAY_MIN` | no | A client who keeps writing is tagged at most this many minutes after their first message. Default 15. |
+| `OPENAI_API_KEY` | for AI drafts | Same key as the dashboard backend. Without it the button answers that drafts are not set up. |
+| `WHATSAPP_AI_DRAFT_MODEL` | no | Model for drafts. Default `OPENAI_MODEL`, else `gpt-4o-mini`. |
+| `WHATSAPP_AI_DRAFT` | no | `false` hides the AI draft button. |
+| `WHATSAPP_HISTORY_DAYS` | no | Days of message text kept for drafts. Default 90. |
+| `DISCORD_APPLICATION_ID` | for AI drafts | Already set for the onboarding bot; used to send the draft back. |
 | `WHATSAPP_TEAM_NUMBERS` | no | Team WhatsApp numbers: never mirrored, and their messages count as a reply. The company number always counts. |
 | `WHATSAPP_CLIENT_ONLY` | no | Default `true`: only client messages are mirrored. `false` mirrors everyone. |
 | `WHATSAPP_TEAM_MIN_GROUPS` | no | Someone in at least this many groups counts as team. Default 3, minimum 2. |
@@ -59,16 +66,27 @@ The old channel is not deleted.
 The mirror never renames an onboarding channel.
 
 ## Who gets tagged
-When a group is linked to a channel, the watchers and the client's CSM get access and are tagged once in an intro message.
+When a group is linked to a channel, the watchers and the client's CSM get access.
+The intro message tags only the CSM; the watchers are tagged there only when there is no CSM to tag.
 The CSM comes from the client's latest `onboardingjobs` row (`csmName`, `csmEmail`); the dashboard manager is the fallback.
 The CSM's Discord account is found in this order: `discordUserId` on their `tracking_portal_users` row, then `DISCORD_WHATSAPP_MANAGERS` (Sonali to `sonali16`, Subhangi to `subhangisharma0966`), then a unique name match in the server.
 
-When a client writes, the bot posts `@CSM please reply to this client on WhatsApp. cc @Pranjal` with a link to the message.
+Every client message is mirrored at once, but the tag waits for a quiet window: 5 minutes after the client's latest message, and never more than 15 minutes after the first one.
+If the team replies on WhatsApp inside the window, no tag is sent.
+Then the bot posts `@CSM please reply to this client on WhatsApp. cc @Pranjal` with a link to the first unanswered message and an **AI draft** button.
+The pending tag lives in `wa_groups.pingDueAt` and a 20-second timer sends it, so a restart does not lose it.
 If the CSM is not found on Discord, the ping still goes to Pranjal and names the CSM.
 If the CSM is on `DISCORD_WHATSAPP_EXCLUDED_CSMS` (Sarah for now, she has no WhatsApp), the ping reads `@Pranjal please reply to this client on WhatsApp.` and she is not tagged.
 More client messages in the same burst do not ping again.
 A message from the company number or a `WHATSAPP_TEAM_NUMBERS` number marks the group answered.
 If nobody answers, the ping repeats after the cooldown.
+
+## AI draft
+Clicking **AI draft** shows a reply only to the person who clicked, ready to copy into WhatsApp.
+It is written by OpenAI from the stored chat: the client's name, number, plan and CSM, every client message since the team last replied (in full), and the earlier chat, merged per speaker and trimmed to about 6,000 characters, newest first.
+The prompt bans em dashes, filler phrases and invented facts; missing details come back as placeholders like `[date]`.
+Nothing is sent to WhatsApp.
+The chat text goes to OpenAI, the same provider the dashboard backend already uses.
 
 Usernames are resolved from the guild member list, so the Server Members Intent must be on for the bot (the onboarding bot already needs it).
 Anyone not in the server is listed in `accessMissing` on `GET /api/whatsapp/groups` and retried every 30 minutes.
@@ -123,4 +141,5 @@ All routes are under `/api/whatsapp` and need an admin session.
 `wa_auth` and `wa_auth_keys` hold the encrypted session.
 `wa_groups` maps each group to its channel.
 `wa_mirrored` records one row per message to prevent duplicates, without message text.
+`wa_history` keeps the text of every group message, client and team, for the AI draft, and expires after `WHATSAPP_HISTORY_DAYS`.
 `wa_locks` holds the connection lease.

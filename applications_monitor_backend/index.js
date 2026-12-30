@@ -1,5 +1,5 @@
 import { attendanceRouter } from './attendance/router.js';
-import { whatsappRouter, startWhatsappMirror, closeWhatsappMirror } from './whatsappMirror/index.js';
+import { whatsappRouter, startWhatsappMirror, closeWhatsappMirror, handleWhatsappInteraction } from './whatsappMirror/index.js';
 import express from 'express';
 import Stripe from 'stripe';
 import { registerDiscordRoutes } from './discordBot/discordRoutes.js';
@@ -796,6 +796,7 @@ let notifyPaidClient = async () => ({ status: 'failed', error: 'discord bot not 
     getPublicKey: () => process.env.DISCORD_APP_PUBLIC_KEY || '',
     runSweep: runDiscordOnboardingOnce,
     cronSecret: process.env.DISCORD_CRON_SECRET || '',
+    extraInteractions: handleWhatsappInteraction,
   });
 }
 

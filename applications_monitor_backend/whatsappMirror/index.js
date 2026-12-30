@@ -6,9 +6,10 @@ import { createDiscordApi } from '../discordBot/discordApi.js';
 import { createAuthStore } from './authStore.js';
 import { createLock } from './lock.js';
 import {
-  DEFAULT_EXCLUDED, DEFAULT_MANAGERS, DEFAULT_PING_COOLDOWN_MS, DEFAULT_REPLY_PINGS, DEFAULT_WATCHERS,
-  createNotifier, parseHandles, parseManagerMap, parseNumbers,
+  DEFAULT_EXCLUDED, DEFAULT_MANAGERS, DEFAULT_PING_COOLDOWN_MS, DEFAULT_PING_DELAY_MS, DEFAULT_PING_MAX_DELAY_MS,
+  DEFAULT_REPLY_PINGS, DEFAULT_WATCHERS, createNotifier, parseHandles, parseManagerMap, parseNumbers,
 } from './notify.js';
+import { createDraftHandler, ensureHistoryIndexes } from './aiDraft.js';
 import { createMirrorState, ensureMirrorIndexes, handleGroupsUpdate, handleUpsert } from './mirror.js';
 import { createClientLookup } from './clientLookup.js';
 import { createWhatsappRouter } from './routes.js';
@@ -17,6 +18,11 @@ import { createSecretBox } from './secretBox.js';
 import { createSession } from './session.js';
 
 let session = null;
+let notifierRef = null;
+let pingTimer = null;
+let draftHandler = null;
+/** How often due reply tags are looked for. */
+const PING_SWEEP_MS = 20_000;
 
 const getDb = () => mongoose.connection.db;
 const getGuildId = () => String(process.env.DISCORD_GUILD_ID || '').trim();
@@ -52,6 +58,11 @@ function getSession() {
     maxAttachmentBytes: Math.max(1, Number(process.env.DISCORD_WHATSAPP_MAX_UPLOAD_MB) || 10) * 1024 * 1024,
   };
   const pingMinutes = Number(process.env.DISCORD_WHATSAPP_PING_COOLDOWN_MIN);
+  const minutes = (name, fallbackMs) => {
+    const raw = process.env[name];
+    const n = Number(raw);
+    return raw !== undefined && String(raw).trim() !== '' && Number.isFinite(n) && n >= 0 ? n * 60_000 : fallbackMs;
+  };
   const notifier = discord
     ? createNotifier({
         db: getDb(),
@@ -67,9 +78,13 @@ function getSession() {
             : parseHandles(process.env.DISCORD_WHATSAPP_EXCLUDED_CSMS, DEFAULT_EXCLUDED),
           teamNumbers: parseNumbers(process.env.WHATSAPP_TEAM_NUMBERS),
           pingCooldownMs: pingMinutes > 0 ? pingMinutes * 60_000 : DEFAULT_PING_COOLDOWN_MS,
+          pingDelayMs: minutes('DISCORD_WHATSAPP_PING_DELAY_MIN', DEFAULT_PING_DELAY_MS),
+          pingMaxDelayMs: minutes('DISCORD_WHATSAPP_PING_MAX_DELAY_MIN', DEFAULT_PING_MAX_DELAY_MS),
+          draftButton: process.env.WHATSAPP_AI_DRAFT !== 'false',
         },
       })
     : null;
+  notifierRef = notifier;
   const minGroups = Number(process.env.WHATSAPP_TEAM_MIN_GROUPS);
   // Mirrors client messages only, unless WHATSAPP_CLIENT_ONLY=false.
   const team = process.env.WHATSAPP_CLIENT_ONLY === 'false'
@@ -127,12 +142,47 @@ function getSession() {
 
 export const whatsappRouter = createWhatsappRouter({ getSession, getDb, getGuildId });
 
+/**
+ * Handles the "AI draft" button. Pass to registerDiscordRoutes as extraInteractions.
+ * Returns null for any other click, so the onboarding bot keeps its own buttons.
+ */
+export function handleWhatsappInteraction(interaction) {
+  if (!String(interaction?.data?.custom_id ?? '').startsWith('wa:')) return null;
+  if (!getDb()) return { body: { type: 4, data: { content: 'Not ready yet, please try again.', flags: 64 } } };
+  draftHandler ??= createDraftHandler({
+    db: getDb(),
+    applicationId: String(process.env.DISCORD_APPLICATION_ID || '').trim(),
+    apiKey: String(process.env.OPENAI_API_KEY || '').trim(),
+    model: String(process.env.WHATSAPP_AI_DRAFT_MODEL || process.env.OPENAI_MODEL || '').trim() || 'gpt-4o-mini',
+  });
+  return draftHandler.handle(interaction);
+}
+
+/** Sends reply tags whose quiet window is over. Runs on a timer; one run at a time. */
+let sweeping = false;
+async function sweepPings() {
+  if (sweeping || !notifierRef) return;
+  sweeping = true;
+  try {
+    await notifierRef.sendDuePings();
+  } catch (err) {
+    console.error(`[whatsapp] ping sweep failed: ${String(err?.message || err).slice(0, 300)}`);
+  } finally {
+    sweeping = false;
+  }
+}
+
 /** Call once Mongo is connected. Never throws: a WhatsApp problem must not stop the HTTP server. */
 export async function startWhatsappMirror() {
   try {
     if (process.env.WHATSAPP_MIRROR_ENABLED !== 'true') return;
     await ensureMirrorIndexes(getDb());
+    const days = Number(process.env.WHATSAPP_HISTORY_DAYS);
+    await ensureHistoryIndexes(getDb(), days > 0 ? days : undefined);
     await createAuthStore({ db: getDb() }).ensureIndexes();
+    getSession();
+    pingTimer ??= setInterval(sweepPings, PING_SWEEP_MS);
+    pingTimer.unref?.();
     await getSession().autoStart();
   } catch (err) {
     console.error(`[whatsapp] start failed: ${String(err?.message || err).slice(0, 300)}`);
@@ -141,6 +191,8 @@ export async function startWhatsappMirror() {
 
 /** Closes the socket and frees the lease, giving up after `timeoutMs` so shutdown never hangs. */
 export async function closeWhatsappMirror(timeoutMs = 3000) {
+  if (pingTimer) clearInterval(pingTimer);
+  pingTimer = null;
   if (!session) return;
   let timer;
   try {

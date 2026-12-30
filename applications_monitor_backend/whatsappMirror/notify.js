@@ -4,9 +4,11 @@
  * - Watchers (the core team) get access to every channel and are tagged once when it is set up.
  * - The client's CSM (see clientLookup.js) is mapped to a Discord user ("sonali" -> sonali16)
  *   and gets access too.
- * - When a client message arrives, the CSM is tagged with "please reply to this client on WhatsApp"
- *   and the reply pings (Pranjal) are cc'd, once per unanswered burst, again after the cooldown.
- *   A message from the company number (or a listed team number) counts as the reply.
+ * - Client messages are mirrored at once, but the CSM is tagged only after a quiet window
+ *   (5 min after the client's latest message, 15 min at most after the first). A team reply in
+ *   that window cancels the tag. The tag says "please reply to this client on WhatsApp", cc's the
+ *   reply pings (Pranjal), carries an "AI draft" button, and repeats after the cooldown while the
+ *   client is still waiting. A message from the company number (or a team number) is the reply.
  *
  * Discord usernames are resolved to user IDs from the guild member list. A raw numeric ID works too.
  */
@@ -22,11 +24,19 @@ export const DEFAULT_MANAGERS = [
   { key: 'subhangi', handle: 'subhangisharma0966' },
 ];
 export const DEFAULT_PING_COOLDOWN_MS = 30 * 60_000;
+/** Quiet time after the client's latest message before the CSM is tagged. */
+export const DEFAULT_PING_DELAY_MS = 5 * 60_000;
+/** A client who keeps writing is still answered: tag at most this long after the burst began. */
+export const DEFAULT_PING_MAX_DELAY_MS = 15 * 60_000;
+/** custom_id of the "AI draft" button: wa:draft:<wa_groups _id>. */
+export const DRAFT_PREFIX = 'wa:draft:';
 
 const MEMBER_TTL_MS = 30 * 60_000;
 /** How long to wait before retrying a setup that could not resolve everyone. */
 const SETUP_RETRY_MS = 30 * 60_000;
 const ID_RE = /^\d{5,25}$/;
+const PING_RETRIES = 3;
+const PING_RETRY_MS = 2 * 60_000;
 
 const safeError = (err) => String(err?.message || err).slice(0, 300);
 
@@ -82,12 +92,17 @@ export function managerHandle(managerName, managers) {
 }
 
 const mention = (id) => `<@${id}>`;
+
+export function draftButton(groupId) {
+  return [{ type: 1, components: [{ type: 2, style: 2, label: 'AI draft', custom_id: `${DRAFT_PREFIX}${groupId}` }] }];
+}
 const userNumber = (jid) => String(jid || '').split('@')[0].split(':')[0].replace(/\D/g, '');
 
 /**
  * @param {{db: object, discord: object, logger?: Console, now?: () => number, config: {
  *   guildId: string, watchers?: string[], replyPings?: string[], managers?: Array<{key: string, handle: string}>,
- *   teamNumbers?: string[], pingCooldownMs?: number, excluded?: string[]}}} deps
+ *   teamNumbers?: string[], pingCooldownMs?: number, pingDelayMs?: number, pingMaxDelayMs?: number,
+ *   excluded?: string[], draftButton?: boolean}}} deps
  */
 export function createNotifier({ db, discord, logger = console, now = () => Date.now(), config }) {
   const watchers = config.watchers || DEFAULT_WATCHERS;
@@ -96,6 +111,9 @@ export function createNotifier({ db, discord, logger = console, now = () => Date
   const excluded = config.excluded || DEFAULT_EXCLUDED;
   const teamNumbers = new Set(config.teamNumbers || []);
   const cooldownMs = config.pingCooldownMs ?? DEFAULT_PING_COOLDOWN_MS;
+  const delayMs = config.pingDelayMs ?? DEFAULT_PING_DELAY_MS;
+  const maxDelayMs = Math.max(delayMs, config.pingMaxDelayMs ?? DEFAULT_PING_MAX_DELAY_MS);
+  const withButton = config.draftButton !== false;
   // Changing who is watched re-runs the setup on every channel, once.
   const version = JSON.stringify([watchers, managers]);
   const groups = () => db.collection('wa_groups');
@@ -173,15 +191,18 @@ export function createNotifier({ db, discord, logger = console, now = () => Date
       const client = group.clientName
         ? `${group.clientName}${group.clientNumber ? ` (#${group.clientNumber})` : ''}`
         : 'not matched to a dashboard client';
+      // Only the CSM is tagged. The team still gets access silently, and is tagged only when there is no CSM to tag.
       const lines = [
         `WhatsApp group linked here: **${group.subject || group.jid}**`,
         `Client: ${client}`,
         manager.id
           ? `CSM: ${mention(manager.id)}`
           : `CSM: ${manager.name || 'unknown'} (${manager.excluded ? 'not tagged for WhatsApp' : 'not found on Discord'})`,
-        `Team: ${watch.ids.map(mention).join(' ')}`,
+        // `Team: ${watch.ids.map(mention).join(' ')}`,
       ];
-      await discord.postMessage(group.discordChannelId, { content: lines.join('\n'), allowedUserIds: ids });
+      if (!manager.id && watch.ids.length) lines.push(`Team: ${watch.ids.map(mention).join(' ')}`);
+      const tagged = manager.id ? [manager.id] : watch.ids;
+      await discord.postMessage(group.discordChannelId, { content: lines.join('\n'), allowedUserIds: tagged });
     }
     const set = {
       accessCheckedAt: new Date(now()),
@@ -202,21 +223,34 @@ export function createNotifier({ db, discord, logger = console, now = () => Date
   };
 
   /**
-   * Called after a message was mirrored. A team message marks the group answered;
-   * a client message tags the manager and the reply pings, at most once per cooldown.
+   * Called after a message was mirrored. A team message marks the group answered and cancels a
+   * pending tag. A client message schedules the tag (sent by sendDuePings), pushing it back while
+   * the client keeps writing, never past maxDelayMs after the first message of the burst.
    */
   async function onMessage(msg, groupDoc, discordMessageId, { team = false } = {}) {
-    if (!groupDoc?.discordChannelId) return;
+    if (!groupDoc?.jid) return;
     const at = now();
     if (team || isTeam(msg)) {
-      if (groupDoc.awaitingReplySince) await groups().updateOne({ jid: groupDoc.jid }, { $set: { awaitingReplySince: null } });
+      if (groupDoc.awaitingReplySince || groupDoc.pingDueAt) {
+        await groups().updateOne(
+          { jid: groupDoc.jid },
+          { $set: { awaitingReplySince: null }, $unset: { pingDueAt: '', pingBurstAt: '', pingMessageId: '' } },
+        );
+      }
       return;
     }
+    if (!groupDoc.discordChannelId) return;
     const lastPing = groupDoc.lastPingAt ? new Date(groupDoc.lastPingAt).getTime() : 0;
-    const waiting = Boolean(groupDoc.awaitingReplySince);
-    if (waiting && at - lastPing < cooldownMs) return;
+    if (groupDoc.awaitingReplySince && at - lastPing < cooldownMs) return;
 
-    const group = groupDoc;
+    const burstAt = groupDoc.pingDueAt && groupDoc.pingBurstAt ? new Date(groupDoc.pingBurstAt).getTime() : at;
+    const set = { pingDueAt: new Date(Math.min(at + delayMs, burstAt + maxDelayMs)) };
+    if (burstAt === at) Object.assign(set, { pingBurstAt: new Date(at), pingMessageId: discordMessageId || null });
+    await groups().updateOne({ jid: groupDoc.jid }, { $set: set });
+  }
+
+  /** Posts the tag for one group whose quiet window is over. */
+  async function sendPing(group, burstAt, discordMessageId) {
     const manager = await managerId(group);
     const cc = (await resolveAll(replyPings)).ids.filter((id) => id !== manager.id);
     const ids = [...new Set([manager.id, ...cc].filter(Boolean))];
@@ -228,12 +262,50 @@ export function createNotifier({ db, discord, logger = console, now = () => Date
     const ccLine = rest.length ? ` cc ${rest.map(mention).join(' ')}` : '';
     const note = manager.id || manager.excluded ? '' : `\n(CSM not found on Discord${manager.name ? `: ${manager.name}` : ''})`;
     const content = `${who} reply to this client on WhatsApp.${ccLine}${link}${note}`;
-    await discord.postMessage(group.discordChannelId, { content, allowedUserIds: ids });
+    await discord.postMessage(group.discordChannelId, {
+      content,
+      allowedUserIds: ids,
+      ...(withButton && group._id ? { components: draftButton(String(group._id)) } : {}),
+    });
     await groups().updateOne(
       { jid: group.jid },
-      { $set: { lastPingAt: new Date(at), awaitingReplySince: groupDoc.awaitingReplySince || new Date(at) } },
+      { $set: { lastPingAt: new Date(now()), awaitingReplySince: group.awaitingReplySince || new Date(burstAt) } },
     );
   }
 
-  return { ensureAccess, onMessage, version };
+  /**
+   * Sends every tag whose window is over. Each group is claimed atomically, so two runs (or two
+   * servers) never tag twice. Run on a timer. Returns how many were sent.
+   */
+  async function sendDuePings() {
+    let sent = 0;
+    for (;;) {
+      const claimed = await groups().findOneAndUpdate(
+        { pingDueAt: { $lte: new Date(now()) } },
+        { $unset: { pingDueAt: '', pingBurstAt: '', pingMessageId: '' } },
+        { sort: { pingDueAt: 1 }, returnDocument: 'before' },
+      );
+      if (!claimed) return sent;
+      if (!claimed.discordChannelId || claimed.enabled === false) continue;
+      const burstAt = claimed.pingBurstAt ? new Date(claimed.pingBurstAt).getTime() : now();
+      try {
+        await sendPing(claimed, burstAt, claimed.pingMessageId);
+        if (claimed.pingRetries) await groups().updateOne({ jid: claimed.jid }, { $unset: { pingRetries: '' } });
+        sent++;
+      } catch (err) {
+        logger.error(`[whatsapp] reply ping failed (${claimed.jid}): ${safeError(err)}`);
+        // Put it back for a later run, a few times, unless a newer message already rescheduled it.
+        const retries = (claimed.pingRetries || 0) + 1;
+        const retry = retries <= PING_RETRIES
+          ? { pingDueAt: new Date(now() + PING_RETRY_MS), pingBurstAt: new Date(burstAt), pingMessageId: claimed.pingMessageId || null, pingRetries: retries }
+          : { pingRetries: 0 };
+        await groups().updateOne(
+          { jid: claimed.jid, pingDueAt: { $exists: false } },
+          { $set: { lastError: `reply ping: ${safeError(err)}`, ...retry } },
+        );
+      }
+    }
+  }
+
+  return { ensureAccess, onMessage, sendDuePings, isTeam, version };
 }

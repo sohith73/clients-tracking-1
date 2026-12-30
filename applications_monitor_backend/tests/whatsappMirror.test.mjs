@@ -30,6 +30,7 @@ before(async () => {
   db = mongoose.connection.db;
   box = createSecretBox(SECRET);
   await ensureMirrorIndexes(db);
+  await (await import('../whatsappMirror/aiDraft.js')).ensureHistoryIndexes(db);
   await createAuthStore({ db, box }).ensureIndexes();
 });
 after(async () => {
@@ -37,7 +38,7 @@ after(async () => {
   if (mongo) await mongo.stop();
 });
 beforeEach(async () => {
-  await Promise.all(['wa_auth', 'wa_auth_keys', 'wa_locks', 'wa_mirrored', 'wa_groups', 'wa_meta'].map((c) => db.collection(c).deleteMany({})));
+  await Promise.all(['wa_auth', 'wa_auth_keys', 'wa_locks', 'wa_mirrored', 'wa_groups', 'wa_meta', 'wa_history'].map((c) => db.collection(c).deleteMany({})));
 });
 
 test('secret must be at least 32 characters', () => {
@@ -538,6 +539,8 @@ function taggingSetup({ members = MEMBERS, teamNumbers = [], subject = SUBJECT }
   base.deps.clients = createClientLookup({ db, now: () => clock });
   base.deps.notifier = createNotifier({ db, discord: d, logger: quiet, now: () => clock, config: { guildId: GUILD, teamNumbers } });
   base.tick = (ms) => { clock += ms; };
+  // The CSM is tagged after the 5 minute quiet window, by the timer that calls sendDuePings.
+  base.flush = async () => { clock += 5 * 60_000; return base.deps.notifier.sendDuePings(); };
   base.deps.sock.groupMetadata = async () => ({ subject });
   return base;
 }
@@ -598,6 +601,9 @@ test('with an onboarding channel the group posts there, no WhatsApp channel is m
   assert.equal(intro.channelId, ONBOARDING);
   assert.match(intro.content, /Client: Asha Rao \(#5972\)/);
   assert.match(intro.content, new RegExp(`CSM: <@${SUBHANGI}>`));
+  // Only the CSM is tagged; the team gets access without a tag.
+  assert.equal(/Team:/.test(intro.content), false);
+  assert.deepEqual(intro.allowedUserIds, [SUBHANGI]);
   assert.deepEqual(discord.calls.grants[0], { channelId: ONBOARDING, ids: [...W, SUBHANGI] });
   const group = await db.collection('wa_groups').findOne({ jid: '6001@g.us' });
   assert.equal(group.channelSource, 'onboarding');
@@ -627,39 +633,83 @@ test('a WhatsApp channel moves to the onboarding channel once it exists, and is 
   assert.equal(discord.calls.renames.length, 0);
 });
 
-test('client message tags the CSM with Pranjal in cc, once per burst, again after cooldown, reset by a team reply', async () => {
+test('client message tags the CSM with Pranjal in cc after the quiet window, once per burst, again after cooldown', async () => {
   await linkOnboarding();
-  const { deps, discord, tick } = taggingSetup({ teamNumbers: ['918888888888'] });
+  const { deps, discord, tick, flush } = taggingSetup({ teamNumbers: ['918888888888'] });
   const jid = '6003@g.us';
   const pings = () => discord.calls.messages.filter((m) => /reply to this client/.test(m.content));
   await run(deps, [msg({ conversation: 'q1' }, { jid }), msg({ conversation: 'q2' }, { jid })]);
   assert.equal((await db.collection('wa_groups').findOne({ jid })).lastError, null);
+  assert.equal(discord.calls.posts.length, 2); // mirrored at once
+  assert.equal(pings().length, 0); // tagged only after 5 quiet minutes
+  tick(4 * 60_000);
+  assert.equal(await deps.notifier.sendDuePings(), 0);
+  tick(60_000);
+  assert.equal(await deps.notifier.sendDuePings(), 1);
+  assert.equal(await deps.notifier.sendDuePings(), 0); // claimed once
   assert.equal(pings().length, 1);
   assert.ok(pings()[0].content.startsWith(`<@${SUBHANGI}> please reply to this client on WhatsApp. cc <@${PRANJAL}> https://discord.com/channels/`));
   assert.deepEqual(pings()[0].allowedUserIds, [SUBHANGI, PRANJAL]);
+  const group = await db.collection('wa_groups').findOne({ jid });
+  assert.deepEqual(pings()[0].components, [{ type: 1, components: [{ type: 2, style: 2, label: 'AI draft', custom_id: `wa:draft:${group._id}` }] }]);
+  assert.equal(new Date(group.awaitingReplySince).getTime(), NOW);
 
-  tick(31 * 60_000);
+  tick(10 * 60_000);
+  await run(deps, [msg({ conversation: 'hello?' }, { jid })]);
+  await flush();
+  assert.equal(pings().length, 1); // still inside the 30 min cooldown
+  tick(21 * 60_000);
   await run(deps, [msg({ conversation: 'still there?' }, { jid })]);
+  await flush();
   assert.equal(pings().length, 2);
 
   await run(deps, [msg({ conversation: 'on it' }, { jid, key: { participant: '918888888888@s.whatsapp.net' } })]);
   assert.equal((await db.collection('wa_groups').findOne({ jid })).awaitingReplySince, null);
   tick(60_000);
   await run(deps, [msg({ conversation: 'thanks' }, { jid })]);
+  await flush();
   assert.equal(pings().length, 3);
   await run(deps, [msg({ conversation: 'from us' }, { jid, fromMe: true })]);
+  await flush();
   assert.equal(pings().length, 3);
+});
+
+test('a team reply inside the quiet window cancels the tag; a chatty client is tagged within 15 minutes', async () => {
+  await linkOnboarding();
+  const { deps, discord, tick } = taggingSetup({ teamNumbers: ['918888888888'] });
+  const pings = () => discord.calls.messages.filter((m) => /reply to this client/.test(m.content));
+  await run(deps, [msg({ conversation: 'is my resume done?' }, { jid: '6010@g.us' })]);
+  tick(2 * 60_000);
+  await run(deps, [msg({ conversation: 'yes, sharing it now' }, { jid: '6010@g.us', key: { participant: '918888888888@s.whatsapp.net' } })]);
+  tick(10 * 60_000);
+  assert.equal(await deps.notifier.sendDuePings(), 0);
+  assert.equal(pings().length, 0);
+  assert.equal((await db.collection('wa_groups').findOne({ jid: '6010@g.us' })).pingDueAt, undefined);
+
+  // Each message pushes the tag back 5 minutes, but never past 15 minutes after the first.
+  const jid = '6011@g.us';
+  for (let i = 0; i < 5; i++) {
+    await run(deps, [msg({ conversation: `msg ${i}` }, { jid, id: `chatty-${i}` })]);
+    tick(4 * 60_000);
+    if (i < 3) assert.equal(await deps.notifier.sendDuePings(), 0, `no tag after message ${i}`);
+  }
+  assert.equal(await deps.notifier.sendDuePings(), 1);
+  const ping = pings().at(-1);
+  const firstMirrored = await db.collection('wa_mirrored').findOne({ chatJid: jid, msgId: 'chatty-0' });
+  assert.ok(ping.content.endsWith(`/${firstMirrored.discordMessageId}`)); // links the first unanswered message
 });
 
 test('the CSM portal discordUserId wins; with no Discord match the ping still goes to Pranjal', async () => {
   await db.collection('tracking_portal_users').insertOne({ email: 'subhangi@flashfirehq.com', name: 'Subhangi', discordUserId: '123450000000000001' });
   const a = taggingSetup();
   await run(a.deps, [msg({ conversation: 'hi' }, { jid: '6004@g.us' })]);
+  await a.flush();
   assert.ok(a.discord.calls.messages.at(-1).content.startsWith('<@123450000000000001> please reply'));
 
   await db.collection('tracking_portal_users').deleteMany({});
   const b = taggingSetup({ members: MEMBERS.filter((m) => m.user.username !== 'subhangisharma0966') });
   await run(b.deps, [msg({ conversation: 'hello' }, { jid: '6005@g.us' })]);
+  await b.flush();
   const ping = b.discord.calls.messages.at(-1);
   assert.equal(ping.content.split('\n')[0].startsWith(`<@${PRANJAL}> please reply to this client on WhatsApp.`), true);
   assert.match(ping.content, /CSM not found on Discord: Subhangi Sharma/);
@@ -670,12 +720,16 @@ test('an excluded CSM (Sarah) is never tagged: Pranjal is asked directly', async
   await db.collection('onboardingjobs').updateOne({ clientEmail: 'asha@example.com' }, { $set: { csmName: 'Sara Ali', csmEmail: 'sara@flashfirehq.com' } });
   await db.collection('tracking_portal_users').insertOne({ email: 'sara@flashfirehq.com', name: 'Sara Ali', discordUserId: SARAH });
   await linkOnboarding();
-  const { deps, discord } = taggingSetup();
+  const { deps, discord, flush } = taggingSetup();
   await run(deps, [msg({ conversation: 'Should I put my linkedin from my previous email?' }, { jid: '6007@g.us' })]);
   const intro = discord.calls.messages.find((m) => /linked here/.test(m.content));
   assert.match(intro.content, /CSM: Sara Ali \(not tagged for WhatsApp\)/);
   assert.equal(intro.allowedUserIds.includes(SARAH), false);
-  assert.equal(intro.content.includes('111111111111111111'), false); // sohith73 not tagged
+  // With no CSM to tag, the team is tagged instead, sohith73 not among them.
+  assert.match(intro.content, new RegExp(`Team: ${W.map((id) => `<@${id}>`).join(' ')}`));
+  assert.deepEqual(intro.allowedUserIds, W);
+  assert.equal(intro.content.includes('111111111111111111'), false);
+  await flush();
   const ping = discord.calls.messages.at(-1);
   assert.equal(ping.content.startsWith(`<@${PRANJAL}> please reply to this client on WhatsApp. https://discord.com/channels/`), true);
   assert.equal(ping.content.includes('CSM not found'), false);
@@ -683,12 +737,136 @@ test('an excluded CSM (Sarah) is never tagged: Pranjal is asked directly', async
 });
 
 test('a Discord failure while tagging never drops the mirrored message', async () => {
-  const { deps, discord } = taggingSetup();
+  const { deps, discord, flush } = taggingSetup();
   discord.postMessage = async () => { throw new Error('Missing Access'); };
   await run(deps, [msg({ conversation: 'hello' }, { jid: '6006@g.us' })]);
+  assert.equal(await flush(), 0);
   const group = await db.collection('wa_groups').findOne({ jid: '6006@g.us' });
   assert.match(group.lastError, /Missing Access/);
   assert.equal(discord.calls.posts.length, 1);
+});
+
+// ── AI draft button ──
+
+const { cleanDraft, createDraftHandler, buildPrompt, mergeTurns } = await import('../whatsappMirror/aiDraft.js');
+const APP_ID = '800000000000000008';
+
+function fakeOpenAi(reply = 'Hi Asha, your resume is ready \u2014 I will share it today.') {
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    calls.push({ url, init, body: init.body ? JSON.parse(init.body) : null });
+    if (String(url).includes('openai.com')) {
+      return { ok: true, status: 200, json: async () => ({ choices: [{ message: { content: reply } }] }) };
+    }
+    return { ok: true, status: 200, json: async () => ({}) };
+  };
+  return { calls, fetchImpl };
+}
+const click = (groupId, channelId, extra = {}) => ({
+  type: 3, token: 'interaction-token-1', channel_id: channelId,
+  member: { user: { id: SUBHANGI } }, data: { custom_id: `wa:draft:${groupId}` }, ...extra,
+});
+
+test('every message, client and team, is stored; the AI draft sends client facts, the waiting messages and the chat', async () => {
+  await linkOnboarding();
+  await db.collection('users').updateOne({ email: 'asha@example.com' }, { $set: { planType: 'Executive' } });
+  const { deps, discord, flush, tick } = taggingSetup({ teamNumbers: ['918888888888'] });
+  deps.team = createTeamDetector({ db, minGroups: 3, manualNumbers: ['918888888888'], now: () => NOW, logger: quiet });
+  deps.sock.fetchAllGroups = async () => ({});
+  const jid = '6020@g.us';
+  const teammate = { participant: '918888888888@s.whatsapp.net' };
+  await run(deps, [msg({ conversation: 'Hi, any update on my resume?' }, { jid, ts: TS })]);
+  await run(deps, [msg({ conversation: 'Working on it, will update soon' }, { jid, key: teammate, ts: TS + 60 })]);
+  await run(deps, [
+    msg({ conversation: 'Can I get it today?' }, { jid, ts: TS + 3600 }),
+    msg({ conversation: 'I have an interview Friday' }, { jid, ts: TS + 3660 }),
+  ]);
+  tick(60 * 60_000);
+  await flush();
+  assert.equal(discord.calls.posts.length, 3); // the team reply is stored but not posted
+  const history = await db.collection('wa_history').find({ jid }).sort({ at: 1 }).toArray();
+  assert.deepEqual(history.map((h) => [h.team, h.text]), [
+    [false, 'Hi, any update on my resume?'], [true, 'Working on it, will update soon'],
+    [false, 'Can I get it today?'], [false, 'I have an interview Friday'],
+  ]);
+
+  const group = await db.collection('wa_groups').findOne({ jid });
+  const ai = fakeOpenAi();
+  const handler = createDraftHandler({ db, applicationId: APP_ID, apiKey: 'sk-test', fetchImpl: ai.fetchImpl, now: () => NOW + 2 * 3600_000, logger: quiet });
+  assert.equal(handler.handle({ type: 3, data: { custom_id: 'onb:resume:abc' } }), null); // not ours
+  const res = handler.handle(click(group._id, ONBOARDING));
+  assert.deepEqual(res.body, { type: 5, data: { flags: 64 } }); // answered at once, only the clicker sees it
+  await res.after();
+  const [openai, edit] = ai.calls;
+  assert.equal(openai.body.model, 'gpt-4o-mini');
+  assert.match(openai.body.messages[0].content, /Never use em dashes/);
+  assert.equal(openai.body.messages[1].content, [
+    'About the client:\n- Name: Asha Rao (client #5972)\n- Plan: Executive\n- CSM: Subhangi Sharma',
+    'Now: 2 Nov 17:30 IST',
+    'Earlier chat, oldest first:\n"""\n[2 Nov 15:30] Client (Asha): Hi, any update on my resume?\n[2 Nov 15:31] Flashfire team: Working on it, will update soon\n"""',
+    // Two client messages a minute apart are one turn.
+    'Waiting for a reply:\n"""\n[2 Nov 16:30] Client (Asha): Can I get it today? / I have an interview Friday\n"""',
+  ].join('\n\n'));
+  assert.equal(edit.url, `https://discord.com/api/v10/webhooks/${APP_ID}/interaction-token-1/messages/@original`);
+  assert.equal(edit.init.method, 'PATCH');
+  assert.equal(edit.body.content, 'AI draft, check it before sending:\n```\nHi Asha, your resume is ready, I will share it today.\n```');
+  assert.deepEqual(edit.body.allowed_mentions, { parse: [] });
+
+  // A double click within a few seconds does not call OpenAI twice.
+  const again = createDraftHandler({ db, applicationId: APP_ID, apiKey: 'sk-test', fetchImpl: ai.fetchImpl, now: () => NOW, logger: quiet });
+  again.handle(click(group._id, ONBOARDING));
+  assert.match(again.handle(click(group._id, ONBOARDING)).body.data.content, /Already writing/);
+});
+
+test('a long chat is trimmed to a budget: waiting messages first, then the newest earlier turns', () => {
+  const at = (min) => new Date(NOW + min * 60_000);
+  const history = [];
+  for (let i = 0; i < 100; i++) {
+    history.push({ at: at(i * 30), team: i % 2 === 1, sender: 'Asha', text: `message ${i} ${'x'.repeat(200)}` });
+  }
+  history.push({ at: at(3001), team: false, sender: 'Asha', text: 'final question?', quote: 'Flashfire Ops: your plan starts Monday' });
+  const prompt = buildPrompt(history, { now: NOW });
+  assert.ok(prompt.length < 10_000, `prompt is ${prompt.length} chars`);
+  assert.match(prompt, /older turns left out/);
+  assert.match(prompt, /message 99 /); // newest earlier turn kept
+  assert.equal(/message 0 /.test(prompt), false); // oldest dropped
+  assert.match(prompt, /Waiting for a reply:\n"""\n\[[^\]]+\] Client \(Asha\): \(replying to Flashfire Ops: your plan starts Monday\) final question\?/);
+  assert.equal(mergeTurns([{ at: at(0), team: false, text: 'a' }, { at: at(30), team: false, text: 'b' }]).length, 2); // far apart, two turns
+});
+
+test('AI draft refuses a button from another channel, missing setup, and reports OpenAI failures', async () => {
+  const { insertedId } = await db.collection('wa_groups').insertOne({ jid: '6021@g.us', discordChannelId: ONBOARDING });
+  const ai = fakeOpenAi();
+  const noKey = createDraftHandler({ db, applicationId: APP_ID, apiKey: '', fetchImpl: ai.fetchImpl, logger: quiet });
+  assert.match(noKey.handle(click(insertedId, ONBOARDING)).body.data.content, /OPENAI_API_KEY/);
+  const noApp = createDraftHandler({ db, applicationId: '', apiKey: 'sk', fetchImpl: ai.fetchImpl, logger: quiet });
+  assert.match(noApp.handle(click(insertedId, ONBOARDING)).body.data.content, /DISCORD_APPLICATION_ID/);
+
+  const h = createDraftHandler({ db, applicationId: APP_ID, apiKey: 'sk', fetchImpl: ai.fetchImpl, logger: quiet });
+  await h.handle(click(insertedId, '990000000000000001')).after();
+  assert.match(ai.calls.at(-1).body.content, /does not belong/);
+  assert.equal(ai.calls.some((c) => c.url.includes('openai')), false);
+
+  await h.handle(click(insertedId, ONBOARDING, { member: { user: { id: PRANJAL } } })).after();
+  assert.match(ai.calls.at(-1).body.content, /No client messages/);
+
+  await db.collection('wa_history').insertOne({ jid: '6021@g.us', msgId: 'x', at: new Date(NOW), team: false, sender: 'Asha', text: 'hello' });
+  const broken = createDraftHandler({
+    db, applicationId: APP_ID, apiKey: 'sk', logger: quiet,
+    fetchImpl: async (url, init) => {
+      if (String(url).includes('openai')) return { ok: false, status: 429, json: async () => ({ error: { message: 'rate limit' } }) };
+      ai.calls.push({ url, body: JSON.parse(init.body) });
+      return { ok: true, status: 200 };
+    },
+  });
+  await broken.handle(click(insertedId, ONBOARDING)).after();
+  assert.match(ai.calls.at(-1).body.content, /Could not write a draft/);
+});
+
+test('draft text cleanup', () => {
+  assert.equal(cleanDraft('Sure \u2014 done\u2013today \u201cok\u201d it\u2019s fine\u2026'), 'Sure, done, today "ok" it\'s fine...');
+  assert.equal(cleanDraft('"Hi Asha, all set."'), 'Hi Asha, all set.');
+  assert.equal(cleanDraft('a ``` b'), "a ''' b");
 });
 
 // ── Client messages only: team detected by group membership ──
@@ -737,7 +915,7 @@ test('detector: company number, manual numbers and detected team; refresh is cac
 });
 
 test('team messages are hidden from Discord but still mark the client as answered', async () => {
-  const { deps, discord } = taggingSetup();
+  const { deps, discord, flush } = taggingSetup();
   deps.team = createTeamDetector({ db, minGroups: 3, now: () => NOW, logger: quiet });
   deps.sock.fetchAllGroups = async () => GROUPS;
   const jid = '5004@g.us';
@@ -751,6 +929,7 @@ test('team messages are hidden from Discord but still mark the client as answere
   await run(deps, [msg({ conversation: 'when will you apply?' }, { jid, key: { participant: '919000000001@s.whatsapp.net' } })]);
   assert.equal(discord.calls.posts.length, 1);
   assert.equal(discord.calls.posts[0].content, 'when will you apply?');
+  await flush();
   assert.ok((await db.collection('wa_groups').findOne({ jid })).awaitingReplySince);
 
   await run(deps, [

@@ -17,7 +17,12 @@ function secretsEqual(provided, expected) {
  * Registers the Discord routes. Everything is injected so it can be tested.
  * Must be called BEFORE the global express.json(), the signature needs the raw body.
  */
-export function registerDiscordRoutes(app, { express, getDeps, getConfig, getPublicKey, runSweep, cronSecret, nowMs = () => Date.now() }) {
+/**
+ * `extraInteractions(interaction)` lets another feature own some buttons (the WhatsApp AI draft).
+ * It returns null for clicks that are not its own, else `{body, after?}`: `body` is sent at once,
+ * `after` runs once the response is out (for work that takes longer than Discord's 3 seconds).
+ */
+export function registerDiscordRoutes(app, { express, getDeps, getConfig, getPublicKey, runSweep, cronSecret, extraInteractions, nowMs = () => Date.now() }) {
   const rawJson = express.raw({ type: 'application/json', limit: '100kb' });
 
   const interactionsHandler = async (req, res) => {
@@ -48,6 +53,15 @@ export function registerDiscordRoutes(app, { express, getDeps, getConfig, getPub
 
       // PING needs no deps, so Discord can verify the endpoint before env is complete.
       if (interaction?.type === 1) return res.status(200).json({ type: 1 });
+
+      const extra = extraInteractions ? await extraInteractions(interaction) : null;
+      if (extra) {
+        res.status(200).json(extra.body);
+        if (extra.after) {
+          extra.after().catch((err) => console.error('[discord-interactions] follow-up failed:', err?.message));
+        }
+        return undefined;
+      }
 
       let deps;
       try {
