@@ -180,3 +180,30 @@ test('a busy shared runner (cron already sweeping) answers 409', async () => {
   await h(mkReq({ headers: { 'x-cron-secret': 'sekret' } }), res);
   assert.equal(res.statusCode, 409);
 });
+
+test('extraInteractions answers its own clicks first, runs the follow-up after responding, and passes others on', async () => {
+  const order = [];
+  const routes = setup({
+    getDeps: async () => { order.push('deps'); return null; },
+    extraInteractions: (interaction) => (interaction.data?.custom_id === 'wa:draft:1'
+      ? { body: { type: 5, data: { flags: 64 } }, after: async () => { order.push('after'); } }
+      : null),
+  });
+  const handler = routes['POST /api/discord/interactions'][1];
+  const res = mkRes();
+  res.json = (b) => { order.push('sent'); res.body = b; return res; };
+  await handler(signedReq({ type: 3, data: { custom_id: 'wa:draft:1' } }), res);
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(res.body, { type: 5, data: { flags: 64 } });
+  assert.deepEqual(order, ['sent', 'after']);
+
+  // Not ours: falls through to the onboarding bot (deps not configured here gives 503).
+  const other = mkRes();
+  await handler(signedReq({ type: 3, data: { custom_id: 'onb:resume:x' } }), other);
+  assert.equal(other.statusCode, 503);
+
+  // Unsigned requests never reach the hook.
+  const bad = mkRes();
+  await handler(signedReq({ type: 3, data: { custom_id: 'wa:draft:1' } }, { sig: '00'.repeat(64) }), bad);
+  assert.equal(bad.statusCode, 401);
+});
