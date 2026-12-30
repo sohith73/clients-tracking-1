@@ -13,7 +13,9 @@
 
 import { resolveCsmDiscordId } from '../discordBot/csmMatch.js';
 
-export const DEFAULT_WATCHERS = ['sohith73', 'ajrocks5711', 'adit89917', 'pranjal_2001', 'pranav_112299'];
+export const DEFAULT_WATCHERS = ['ajrocks5711', 'adit89917', 'pranjal_2001', 'pranav_112299'];
+/** CSMs never tagged for WhatsApp (no WhatsApp access). Their clients' pings go to the reply pings instead. */
+export const DEFAULT_EXCLUDED = ['sarah_ali'];
 export const DEFAULT_REPLY_PINGS = ['pranjal_2001'];
 export const DEFAULT_MANAGERS = [
   { key: 'sonali', handle: 'sonali16' },
@@ -85,12 +87,13 @@ const userNumber = (jid) => String(jid || '').split('@')[0].split(':')[0].replac
 /**
  * @param {{db: object, discord: object, logger?: Console, now?: () => number, config: {
  *   guildId: string, watchers?: string[], replyPings?: string[], managers?: Array<{key: string, handle: string}>,
- *   teamNumbers?: string[], pingCooldownMs?: number}}} deps
+ *   teamNumbers?: string[], pingCooldownMs?: number, excluded?: string[]}}} deps
  */
 export function createNotifier({ db, discord, logger = console, now = () => Date.now(), config }) {
   const watchers = config.watchers || DEFAULT_WATCHERS;
   const replyPings = config.replyPings || DEFAULT_REPLY_PINGS;
   const managers = config.managers || DEFAULT_MANAGERS;
+  const excluded = config.excluded || DEFAULT_EXCLUDED;
   const teamNumbers = new Set(config.teamNumbers || []);
   const cooldownMs = config.pingCooldownMs ?? DEFAULT_PING_COOLDOWN_MS;
   // Changing who is watched re-runs the setup on every channel, once.
@@ -130,6 +133,13 @@ export function createNotifier({ db, discord, logger = console, now = () => Date
    * The CSM comes from onboardingjobs; the dashboard manager is the fallback when there is none.
    */
   async function managerId(group) {
+    const found = await findManager(group);
+    if (!found.id || !excluded.length) return found;
+    const skip = new Set((await resolveAll(excluded)).ids);
+    return skip.has(found.id) ? { id: null, handle: null, name: found.name, excluded: true } : found;
+  }
+
+  async function findManager(group) {
     if (group.csmDiscordUserId) return { id: group.csmDiscordUserId, handle: null, name: group.csmName };
     const name = group.csmName || group.dashboardManager || '';
     if (!name) return { id: null, handle: null, name: null };
@@ -166,7 +176,9 @@ export function createNotifier({ db, discord, logger = console, now = () => Date
       const lines = [
         `WhatsApp group linked here: **${group.subject || group.jid}**`,
         `Client: ${client}`,
-        manager.id ? `CSM: ${mention(manager.id)}` : `CSM: ${manager.name || 'unknown'} (not found on Discord)`,
+        manager.id
+          ? `CSM: ${mention(manager.id)}`
+          : `CSM: ${manager.name || 'unknown'} (${manager.excluded ? 'not tagged for WhatsApp' : 'not found on Discord'})`,
         `Team: ${watch.ids.map(mention).join(' ')}`,
       ];
       await discord.postMessage(group.discordChannelId, { content: lines.join('\n'), allowedUserIds: ids });
@@ -209,9 +221,12 @@ export function createNotifier({ db, discord, logger = console, now = () => Date
     const cc = (await resolveAll(replyPings)).ids.filter((id) => id !== manager.id);
     const ids = [...new Set([manager.id, ...cc].filter(Boolean))];
     const link = discordMessageId ? ` https://discord.com/channels/${config.guildId}/${group.discordChannelId}/${discordMessageId}` : '';
-    const who = manager.id ? `${mention(manager.id)} please` : 'Please';
-    const ccLine = cc.length ? ` cc ${cc.map(mention).join(' ')}` : '';
-    const note = manager.id ? '' : `\n(CSM not found on Discord${manager.name ? `: ${manager.name}` : ''})`;
+    // With no CSM to tag, the reply pings are asked directly instead of being cc'd.
+    const lead = manager.id ? [manager.id] : cc;
+    const rest = manager.id ? cc : [];
+    const who = lead.length ? `${lead.map(mention).join(' ')} please` : 'Please';
+    const ccLine = rest.length ? ` cc ${rest.map(mention).join(' ')}` : '';
+    const note = manager.id || manager.excluded ? '' : `\n(CSM not found on Discord${manager.name ? `: ${manager.name}` : ''})`;
     const content = `${who} reply to this client on WhatsApp.${ccLine}${link}${note}`;
     await discord.postMessage(group.discordChannelId, { content, allowedUserIds: ids });
     await groups().updateOne(

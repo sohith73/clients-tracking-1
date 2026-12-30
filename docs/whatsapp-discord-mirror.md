@@ -24,9 +24,10 @@ Code lives in `applications_monitor_backend/whatsappMirror/`.
 | `DISCORD_APPLICATION_ID` | strongly advised | Gives the bot itself access to the private channels it creates. |
 | `DISCORD_WHATSAPP_CATEGORY_NAME` | no | Category name, default `WhatsApp`. |
 | `DISCORD_WHATSAPP_ROLE_ID` | no | Role that can read the mirrored channels. |
-| `DISCORD_WHATSAPP_WATCHERS` | no | Discord usernames or user IDs added to every channel. Default `sohith73,ajrocks5711,adit89917,pranjal_2001,pranav_112299`. |
+| `DISCORD_WHATSAPP_WATCHERS` | no | Discord usernames or user IDs added to every channel. Default `ajrocks5711,adit89917,pranjal_2001,pranav_112299`. |
 | `DISCORD_WHATSAPP_REPLY_PINGS` | no | Cc'd when a client writes, after the CSM. Default `pranjal_2001`. |
 | `DISCORD_WHATSAPP_MANAGERS` | no | CSM name to Discord username. Default `sonali:sonali16,subhangi:subhangisharma0966`. |
+| `DISCORD_WHATSAPP_EXCLUDED_CSMS` | no | CSMs never tagged for WhatsApp, as usernames or IDs. Their clients' pings go to the reply pings. Default `sarah_ali`; `none` clears it. |
 | `DISCORD_WHATSAPP_PING_COOLDOWN_MIN` | no | Minutes before an unanswered client is pinged again. Default 30. |
 | `WHATSAPP_TEAM_NUMBERS` | no | Team WhatsApp numbers: never mirrored, and their messages count as a reply. The company number always counts. |
 | `WHATSAPP_CLIENT_ONLY` | no | Default `true`: only client messages are mirrored. `false` mirrors everyone. |
@@ -64,6 +65,7 @@ The CSM's Discord account is found in this order: `discordUserId` on their `trac
 
 When a client writes, the bot posts `@CSM please reply to this client on WhatsApp. cc @Pranjal` with a link to the message.
 If the CSM is not found on Discord, the ping still goes to Pranjal and names the CSM.
+If the CSM is on `DISCORD_WHATSAPP_EXCLUDED_CSMS` (Sarah for now, she has no WhatsApp), the ping reads `@Pranjal please reply to this client on WhatsApp.` and she is not tagged.
 More client messages in the same burst do not ping again.
 A message from the company number or a `WHATSAPP_TEAM_NUMBERS` number marks the group answered.
 If nobody answers, the ping repeats after the cooldown.
