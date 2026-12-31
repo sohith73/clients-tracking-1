@@ -1,4 +1,4 @@
-import { isResumeLinked, isLinkedInDone, isCoverLetterDone, planNeeds } from './needs.js';
+import { isResumeDone, isLinkedInDone, isCoverLetterDone, planNeeds } from './needs.js';
 import {
   buildFinalMessage,
   buildFollowUpMessage,
@@ -18,7 +18,7 @@ const NEED_LABEL = {
 };
 
 const NOT_DONE_TEXT = {
-  resume: (name) => `I do not see a resume linked for ${name} yet. Link it in the dashboard, then click again.`,
+  resume: (name) => `I do not see a resume linked for ${name} yet, and onboarding is not at Resume in review. Link it or move the status in the dashboard, then click again.`,
   linkedin: (name) => `I do not see LinkedIn optimization marked done for ${name} yet. Finish it in the dashboard, then click again.`,
   cover: (name) => `I do not see a cover letter marked done for ${name} yet. Finish it in the dashboard, then click again.`,
 };
@@ -190,10 +190,10 @@ export async function handleInteraction({ interaction, deps }) {
     // Never trust the click: re-check the database.
     let done = false;
     let job = null;
+    job = user.email ? await deps.loadOnboardingJob(user.email) : null;
     if (need === 'resume') {
-      done = Boolean(isResumeLinked(user));
+      done = Boolean(isResumeDone(user, job));
     } else {
-      job = user.email ? await deps.loadOnboardingJob(user.email) : null;
       done = need === 'linkedin'
         ? Boolean(isLinkedInDone(user, job))
         : Boolean(isCoverLetterDone(user, job));

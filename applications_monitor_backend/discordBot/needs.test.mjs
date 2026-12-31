@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { planNeeds, isResumeLinked, isLinkedInDone, isCoverLetterDone, isNewClient } from './needs.js';
+import { planNeeds, isResumeLinked, isResumeDone, isLinkedInDone, isCoverLetterDone, isNewClient } from './needs.js';
 
 test('planNeeds by plan, case-insensitive and trimmed', () => {
   assert.deepEqual(planNeeds('Executive'), { resume: true, linkedin: true, coverLetter: true });
@@ -47,4 +47,14 @@ test('isNewClient uses createdAt window', () => {
   assert.equal(isNewClient({ createdAt: new Date('2026-09-01T00:00:00Z') }, now, 30), false);
   assert.equal(isNewClient({}, now, 30), false);
   assert.equal(isNewClient({ createdAt: 'nope' }, now, 30), false);
+});
+
+test('isResumeDone: linked, or the onboarding job is at Resume in review or later', () => {
+  assert.equal(isResumeDone(null, null), false);
+  assert.equal(isResumeDone({ resumeLink: [] }, { status: 'resume_in_progress' }), false);
+  assert.equal(isResumeDone({ resumeLink: [] }, { status: 'resume_draft_done' }), false);
+  assert.equal(isResumeDone({ resumeLink: [] }, { status: 'resume_in_review' }), true);
+  assert.equal(isResumeDone({ resumeLink: [] }, { status: 'resume_approved' }), true);
+  assert.equal(isResumeDone({}, { status: 'completed' }), true);
+  assert.equal(isResumeDone({ resumeLink: [{ link: 'https://r/1' }] }, null), true);
 });

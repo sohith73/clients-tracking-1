@@ -26,6 +26,32 @@ export function isResumeLinked(userDoc) {
   return list.some((r) => r && typeof r.link === 'string' && r.link.trim() !== '');
 }
 
+/**
+ * Onboarding statuses where the client already has the resume: in review (sent to the client),
+ * approved, or any later stage. The resume maker is not reminded once the job is here.
+ */
+export const RESUME_DONE_STATUSES = [
+  'resume_in_review',
+  'resume_approved',
+  'linkedin_in_progress',
+  'linkedin_done',
+  'cover_letter_in_progress',
+  'cover_letter_done',
+  'applications_ready',
+  'applications_in_progress',
+  'completed',
+];
+
+/**
+ * The resume step is done when a resume is linked, or the onboarding job has moved to review or past it.
+ * A resume uploaded and sent to the client often never lands in resumeLink, so the status counts too.
+ * @param {{resumeLink?: Array<{link?: string}>}|null} userDoc
+ * @param {{status?: string}|null} onboardingJob
+ */
+export function isResumeDone(userDoc, onboardingJob) {
+  return isResumeLinked(userDoc) || RESUME_DONE_STATUSES.includes(onboardingJob?.status);
+}
+
 const LINKEDIN_DONE_STATUSES = [
   'linkedin_done',
   'cover_letter_in_progress',

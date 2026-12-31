@@ -89,6 +89,13 @@ test('resume linked: type 7 update, components cleared, markResolved called', as
   assert.deepEqual(calls.markResolved, [{ userId: UID, need: 'resume', discordUserId: '222222222222' }]);
 });
 
+test('resume click resolves when onboarding is at Resume in review, with no link', async () => {
+  const { deps, calls } = makeDeps({ loadOnboardingJob: async () => ({ status: 'resume_in_review' }) });
+  const r = await handleInteraction({ interaction: click(`onb:resume:${UID}`, '222222222222'), deps });
+  assert.equal(r.type, 7);
+  assert.deepEqual(calls.markResolved, [{ userId: UID, need: 'resume', discordUserId: '222222222222' }]);
+});
+
 test('cover maps to coverLetter and uses the onboarding job', async () => {
   let askedEmail;
   const { deps, calls } = makeDeps({
