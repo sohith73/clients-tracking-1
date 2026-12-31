@@ -10,6 +10,9 @@ import {
   DEFAULT_REPLY_PINGS, DEFAULT_WATCHERS, createNotifier, parseHandles, parseManagerMap, parseNumbers,
 } from './notify.js';
 import { createDraftHandler, ensureHistoryIndexes } from './aiDraft.js';
+import { createActionHandler } from './actions.js';
+import { createClientFacts } from './clientFacts.js';
+import { DEFAULT_ROLE_THRESHOLD, createSignalEngine, ensureSignalIndexes } from './signals.js';
 import { createMirrorState, ensureMirrorIndexes, handleGroupsUpdate, handleUpsert } from './mirror.js';
 import { createClientLookup } from './clientLookup.js';
 import { createWhatsappRouter } from './routes.js';
@@ -21,6 +24,13 @@ let session = null;
 let notifierRef = null;
 let pingTimer = null;
 let draftHandler = null;
+let actionHandler = null;
+/** clients-tracking frontend, for links in tags. Same order as attendance/notify.js. */
+const appUrl = () => (
+  process.env.APP_URL?.trim() || process.env.FRONTEND_URL?.trim() || process.env.CORS_ORIGIN?.split(',')[0]?.trim() || 'https://dashboardtracking.vercel.app'
+).replace(/\/$/, '');
+const openAiKey = () => String(process.env.OPENAI_API_KEY || '').trim();
+const draftModel = () => String(process.env.WHATSAPP_AI_DRAFT_MODEL || process.env.OPENAI_MODEL || '').trim() || 'gpt-4o-mini';
 /** How often due reply tags are looked for. */
 const PING_SWEEP_MS = 20_000;
 
@@ -67,7 +77,16 @@ function getSession() {
     ? createNotifier({
         db: getDb(),
         discord,
+        // Reads each burst for signals (roles, resume, interviews, complaints). Off with WHATSAPP_SIGNALS=false.
+        signals: process.env.WHATSAPP_SIGNALS === 'false' ? null : createSignalEngine({
+          db: getDb(),
+          apiKey: openAiKey(),
+          model: draftModel(),
+          facts: createClientFacts({ db: getDb() }),
+          roleThreshold: Number(process.env.WHATSAPP_ROLE_COMPLAINTS) >= 1 ? Math.floor(Number(process.env.WHATSAPP_ROLE_COMPLAINTS)) : DEFAULT_ROLE_THRESHOLD,
+        }),
         config: {
+          appUrl: appUrl(),
           guildId: config.guildId,
           watchers: parseHandles(process.env.DISCORD_WHATSAPP_WATCHERS, DEFAULT_WATCHERS),
           replyPings: parseHandles(process.env.DISCORD_WHATSAPP_REPLY_PINGS, DEFAULT_REPLY_PINGS),
@@ -146,16 +165,23 @@ export const whatsappRouter = createWhatsappRouter({ getSession, getDb, getGuild
  * Handles the "AI draft" button. Pass to registerDiscordRoutes as extraInteractions.
  * Returns null for any other click, so the onboarding bot keeps its own buttons.
  */
-export function handleWhatsappInteraction(interaction) {
+export async function handleWhatsappInteraction(interaction) {
   if (!String(interaction?.data?.custom_id ?? '').startsWith('wa:')) return null;
   if (!getDb()) return { body: { type: 4, data: { content: 'Not ready yet, please try again.', flags: 64 } } };
   draftHandler ??= createDraftHandler({
     db: getDb(),
     applicationId: String(process.env.DISCORD_APPLICATION_ID || '').trim(),
-    apiKey: String(process.env.OPENAI_API_KEY || '').trim(),
-    model: String(process.env.WHATSAPP_AI_DRAFT_MODEL || process.env.OPENAI_MODEL || '').trim() || 'gpt-4o-mini',
+    apiKey: openAiKey(),
+    model: draftModel(),
   });
-  return draftHandler.handle(interaction);
+  if (!actionHandler) {
+    // Loaded on first click so this module does not pull the onboarding controller in at import time.
+    const { patchOnboardingJob } = await import('../controllers/onboardingController.js');
+    actionHandler = createActionHandler({ db: getDb(), patchOnboardingJob });
+  }
+  return draftHandler.handle(interaction) || (await actionHandler.handle(interaction)) || {
+    body: { type: 4, data: { content: 'Not supported.', flags: 64 } },
+  };
 }
 
 /** Sends reply tags whose quiet window is over. Runs on a timer; one run at a time. */
@@ -179,6 +205,7 @@ export async function startWhatsappMirror() {
     await ensureMirrorIndexes(getDb());
     const days = Number(process.env.WHATSAPP_HISTORY_DAYS);
     await ensureHistoryIndexes(getDb(), days > 0 ? days : undefined);
+    await ensureSignalIndexes(getDb());
     await createAuthStore({ db: getDb() }).ensureIndexes();
     getSession();
     pingTimer ??= setInterval(sweepPings, PING_SWEEP_MS);

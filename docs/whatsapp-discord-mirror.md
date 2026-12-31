@@ -35,6 +35,9 @@ Code lives in `applications_monitor_backend/whatsappMirror/`.
 | `WHATSAPP_AI_DRAFT_MODEL` | no | Model for drafts. Default `OPENAI_MODEL`, else `gpt-4o-mini`. |
 | `WHATSAPP_AI_DRAFT` | no | `false` hides the AI draft button. |
 | `WHATSAPP_HISTORY_DAYS` | no | Days of message text kept for drafts. Default 90. |
+| `WHATSAPP_SIGNALS` | no | `false` turns off client signals (roles, resume, interviews, complaints). Needs `OPENAI_API_KEY`. |
+| `WHATSAPP_ROLE_COMPLAINTS` | no | Role complaints within 14 days before the AI summary is flagged. Default 2. |
+| `APP_URL` | no | clients-tracking frontend for the AI Summaries link. Falls back to `FRONTEND_URL`, the first `CORS_ORIGIN`, then `https://dashboardtracking.vercel.app`. |
 | `DISCORD_APPLICATION_ID` | for AI drafts | Already set for the onboarding bot; used to send the draft back. |
 | `WHATSAPP_TEAM_NUMBERS` | no | Team WhatsApp numbers: never mirrored, and their messages count as a reply. The company number always counts. |
 | `WHATSAPP_CLIENT_ONLY` | no | Default `true`: only client messages are mirrored. `false` mirrors everyone. |
@@ -81,9 +84,27 @@ More client messages in the same burst do not ping again.
 A message from the company number or a `WHATSAPP_TEAM_NUMBERS` number marks the group answered.
 If nobody answers, the ping repeats after the cooldown.
 
+## Client signals
+When a tag is due, one gpt-4o-mini call reads the client's messages from that burst and looks for six signals.
+Each one must quote the client word for word; a quote that is not in the messages is dropped.
+They are stored in `wa_signals` and add a line to the tag:
+
+| Signal | Tag line | Button |
+|---|---|---|
+| Job roles are wrong | First time: a quiet note. The 2nd time in 14 days: every quote, a link to `/ai-summaries` and a suggested Notes to AI line. | **Add to Notes to AI**: appends the line to `profiles.aiNotes` and sets `summaryStale`, so the dashboard's 30 minute sweep rebuilds the summary. The count starts again. |
+| Resume approved | The client's words. | **Mark resume approved**, while onboarding is before `resume_approved`. Runs the onboarding board's own status change, so the LinkedIn member is assigned and notified as usual. |
+| Resume change | The request, and the resume maker tagged. | |
+| Interview | Company and date as the client said them. | |
+| Unhappy | The complaint. The CSM and Pranjal are both asked, with "now". | |
+| Asks about applications | Applied in the last 7 days and in total, from `jobdbs`. | |
+
+A message with refund, cancel or complaint words is tagged at once, without the quiet window, and even inside the cooldown (once per cooldown).
+Only an active CSM, team lead or admin whose portal account has their Discord ID can use the buttons, and each change records who clicked.
+If OpenAI fails, the plain tag goes out.
+
 ## AI draft
 Clicking **AI draft** shows a reply only to the person who clicked, ready to copy into WhatsApp.
-It is written by OpenAI from the stored chat: the client's name, number, plan and CSM, every client message since the team last replied (in full), and the earlier chat, merged per speaker and trimmed to about 6,000 characters, newest first.
+It is written by OpenAI from the stored chat and what the dashboard knows: name, number, plan, CSM, onboarding stage, whether the resume is linked, applications in the last 7 days and in total, the start of the AI summary and the Notes to AI, every client message since the team last replied (in full), and the earlier chat, merged per speaker and trimmed to about 6,000 characters, newest first.
 The prompt bans em dashes, filler phrases and invented facts; missing details come back as placeholders like `[date]`.
 Nothing is sent to WhatsApp.
 The chat text goes to OpenAI, the same provider the dashboard backend already uses.
@@ -141,5 +162,6 @@ All routes are under `/api/whatsapp` and need an admin session.
 `wa_auth` and `wa_auth_keys` hold the encrypted session.
 `wa_groups` maps each group to its channel.
 `wa_mirrored` records one row per message to prevent duplicates, without message text.
+`wa_signals` keeps one row per signal found, with the client's quote and who acted on it.
 `wa_history` keeps the text of every group message, client and team, for the AI draft, and expires after `WHATSAPP_HISTORY_DAYS`.
 `wa_locks` holds the connection lease.

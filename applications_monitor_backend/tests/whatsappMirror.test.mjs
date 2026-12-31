@@ -521,7 +521,7 @@ const ONBOARDING = '990000000000005972';
 const SUBJECT = 'Flashfire 5972 GB PRM2708';
 let ASHA_ID;
 
-function taggingSetup({ members = MEMBERS, teamNumbers = [], subject = SUBJECT } = {}) {
+function taggingSetup({ members = MEMBERS, teamNumbers = [], subject = SUBJECT, signals = null } = {}) {
   const base = setup();
   const d = base.discord;
   d.calls.grants = [];
@@ -537,7 +537,10 @@ function taggingSetup({ members = MEMBERS, teamNumbers = [], subject = SUBJECT }
   let clock = NOW;
   base.deps.now = () => clock;
   base.deps.clients = createClientLookup({ db, now: () => clock });
-  base.deps.notifier = createNotifier({ db, discord: d, logger: quiet, now: () => clock, config: { guildId: GUILD, teamNumbers } });
+  base.deps.notifier = createNotifier({
+    db, discord: d, logger: quiet, now: () => clock, config: { guildId: GUILD, teamNumbers, appUrl: 'https://ct.example' },
+    signals: signals ? signals(() => clock) : null,
+  });
   base.tick = (ms) => { clock += ms; };
   // The CSM is tagged after the 5 minute quiet window, by the timer that calls sendDuePings.
   base.flush = async () => { clock += 5 * 60_000; return base.deps.notifier.sendDuePings(); };
@@ -547,7 +550,7 @@ function taggingSetup({ members = MEMBERS, teamNumbers = [], subject = SUBJECT }
 const linkOnboarding = () => db.collection('discord_client_threads').insertOne({ userId: String(ASHA_ID), threadId: ONBOARDING, clientEmail: 'asha@example.com' });
 
 beforeEach(async () => {
-  await Promise.all(['users', 'dashboardtrackings', 'onboardingjobs', 'tracking_portal_users', 'discord_client_threads'].map((c) => db.collection(c).deleteMany({})));
+  await Promise.all(['users', 'dashboardtrackings', 'onboardingjobs', 'tracking_portal_users', 'discord_client_threads', 'profiles', 'jobdbs', 'wa_signals'].map((c) => db.collection(c).deleteMany({})));
   const { insertedIds } = await db.collection('users').insertMany([
     { name: 'Asha Rao', email: 'asha@example.com', dashboardManager: 'Sonali' },
     { name: 'Ravi Kumar', email: 'ravi@example.com', dashboardManager: 'Subhangi Sharma' },
@@ -770,6 +773,15 @@ const click = (groupId, channelId, extra = {}) => ({
 test('every message, client and team, is stored; the AI draft sends client facts, the waiting messages and the chat', async () => {
   await linkOnboarding();
   await db.collection('users').updateOne({ email: 'asha@example.com' }, { $set: { planType: 'Executive' } });
+  await db.collection('onboardingjobs').updateOne({ clientEmail: 'asha@example.com' }, { $set: { status: 'resume_in_review' } });
+  await db.collection('profiles').insertOne({ email: 'asha@example.com', aiSummary: 'Data Analyst, SQL and Power BI, 3 years.', aiNotes: { text: 'Remote only.' } });
+  await db.collection('jobdbs').insertMany([
+    { userID: 'asha@example.com', currentStatus: 'applied', appliedDate: '1/11/2026, 3:00:00 pm' },
+    { userID: 'asha@example.com', currentStatus: 'interviewing', appliedDate: '30/10/2026, 9:00:00 am' },
+    { userID: 'asha@example.com', currentStatus: 'applied', appliedDate: '1/9/2026, 9:00:00 am' },
+    { userID: 'asha@example.com', currentStatus: 'saved' },
+    { userID: 'ravi@example.com', currentStatus: 'applied', appliedDate: '1/11/2026, 3:00:00 pm' },
+  ]);
   const { deps, discord, flush, tick } = taggingSetup({ teamNumbers: ['918888888888'] });
   deps.team = createTeamDetector({ db, minGroups: 3, manualNumbers: ['918888888888'], now: () => NOW, logger: quiet });
   deps.sock.fetchAllGroups = async () => ({});
@@ -801,7 +813,12 @@ test('every message, client and team, is stored; the AI draft sends client facts
   assert.equal(openai.body.model, 'gpt-4o-mini');
   assert.match(openai.body.messages[0].content, /Never use em dashes/);
   assert.equal(openai.body.messages[1].content, [
-    'About the client:\n- Name: Asha Rao (client #5972)\n- Plan: Executive\n- CSM: Subhangi Sharma',
+    [
+      'About the client:', '- Name: Asha Rao (client #5972)', '- Plan: Executive', '- CSM: Subhangi Sharma',
+      '- Onboarding: Resume in review with the client', '- Resume linked in dashboard: no',
+      '- Applications: 2 in the last 7 days, 3 in total, 1 marked interviewing',
+      '- Target profile (AI summary, start): Data Analyst, SQL and Power BI, 3 years.', '- Notes to AI: Remote only.',
+    ].join('\n'),
     'Now: 2 Nov 17:30 IST',
     'Earlier chat, oldest first:\n"""\n[2 Nov 15:30] Client (Asha): Hi, any update on my resume?\n[2 Nov 15:31] Flashfire team: Working on it, will update soon\n"""',
     // Two client messages a minute apart are one turn.
@@ -867,6 +884,187 @@ test('draft text cleanup', () => {
   assert.equal(cleanDraft('Sure \u2014 done\u2013today \u201cok\u201d it\u2019s fine\u2026'), 'Sure, done, today "ok" it\'s fine...');
   assert.equal(cleanDraft('"Hi Asha, all set."'), 'Hi Asha, all set.');
   assert.equal(cleanDraft('a ``` b'), "a ''' b");
+});
+
+// ── Client signals: roles, resume approval, complaints, and the buttons that act on them ──
+
+const { createSignalEngine, validateSignals, suggestedNote, URGENT_RE, ensureSignalIndexes } = await import('../whatsappMirror/signals.js');
+const { createActionHandler } = await import('../whatsappMirror/actions.js');
+const { createClientFacts } = await import('../whatsappMirror/clientFacts.js');
+
+/** Fake OpenAI for the classifier: returns the next queued answer for each call. */
+function fakeClassifier(answers) {
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    const body = JSON.parse(init.body);
+    calls.push(body);
+    const next = answers.shift() || { signals: [] };
+    return { ok: true, status: 200, json: async () => ({ choices: [{ message: { content: JSON.stringify(next) } }] }) };
+  };
+  return { calls, fetchImpl };
+}
+const errors = [];
+const errLog = { ...quiet, error: (m) => errors.push(String(m)) };
+const engineWith = (ai) => (clock) => createSignalEngine({
+  db, apiKey: "sk-test", fetchImpl: ai.fetchImpl, now: clock, logger: errLog, facts: createClientFacts({ db, now: clock }),
+});
+const CSM_CLICKER = '123450000000000009';
+const signalClick = (customId, channelId = ONBOARDING, clicker = CSM_CLICKER) => ({
+  type: 3, channel_id: channelId, member: { user: { id: clicker } }, data: { custom_id: customId },
+});
+const tags = (discord) => discord.calls.messages.filter((m) => /reply to this client/.test(m.content));
+const buttonIds = (m) => (m.components?.[0]?.components || []).map((b) => b.custom_id);
+
+test('signals keep only known types with a quote the client really wrote', () => {
+  const burst = [{ text: 'These are not my roles! I want data analyst jobs.' }, { text: 'Resume looks good, go ahead' }];
+  const out = validateSignals({
+    signals: [
+      { type: 'role_mismatch', quote: 'these are not my roles', roles_wanted: 'Data Analyst' },
+      { type: 'role_mismatch', quote: 'not my roles' }, // same type twice, first wins
+      { type: 'resume_approved', quote: 'I approve everything' }, // invented quote
+      { type: 'make_coffee', quote: 'go ahead' }, // unknown type
+      { type: 'resume_approved', quote: 'Resume looks good' },
+    ],
+  }, burst);
+  assert.deepEqual(out.map((s) => [s.type, s.quote]), [['role_mismatch', 'these are not my roles'], ['resume_approved', 'Resume looks good']]);
+  assert.equal(out[0].details.rolesWanted, 'Data Analyst');
+  assert.equal(validateSignals(null, burst).length, 0);
+  assert.equal(suggestedNote({ rolesWanted: 'Data Analyst', rolesNotWanted: 'Data Engineer' }, '30 Dec'), 'Client wants Data Analyst roles, not Data Engineer (said on WhatsApp, 30 Dec).');
+  assert.equal(suggestedNote({}, '30 Dec'), null);
+  assert.ok(URGENT_RE.test('I want a refund now'));
+  assert.ok(URGENT_RE.test('very disappointed with this'));
+  assert.equal(URGENT_RE.test('can you cancel the interview call? I mean reschedule'), true); // the model decides; this only skips the wait
+  assert.equal(URGENT_RE.test('thanks, all good'), false);
+});
+
+test('job roles: the first complaint is noted, the second within 14 days flags the AI summary with a Notes to AI button', async () => {
+  await ensureSignalIndexes(db);
+  await linkOnboarding();
+  await db.collection('profiles').insertOne({ email: 'asha@example.com', aiNotes: { text: 'Remote only.' } });
+  await db.collection('tracking_portal_users').insertOne({ email: 'subhangi@flashfirehq.com', name: 'Subhangi', role: 'csm', isActive: true, discordUserId: CSM_CLICKER });
+  const ai = fakeClassifier([
+    { signals: [{ type: 'role_mismatch', quote: 'these jobs are not my roles', roles_wanted: 'Data Analyst', roles_not_wanted: 'Data Engineer' }] },
+    { signals: [{ type: 'role_mismatch', quote: 'again wrong roles', roles_wanted: 'Data Analyst', roles_not_wanted: 'Data Engineer' }] },
+  ]);
+  const { deps, discord, flush, tick } = taggingSetup({ teamNumbers: ['918888888888'], signals: engineWith(ai) });
+  const jid = '6030@g.us';
+  await run(deps, [msg({ conversation: 'Hi, these jobs are not my roles' }, { jid })]);
+  await flush();
+  assert.equal(ai.calls.length, 1);
+  assert.equal(ai.calls[0].response_format.type, 'json_object');
+  assert.match(ai.calls[0].messages[1].content, /Waiting for a reply:\n"""\n\[[^\]]+\] Client \(Asha\): Hi, these jobs are not my roles/);
+  const first = tags(discord).at(-1);
+  assert.match(first.content, /Job roles: Asha says the roles are off: "these jobs are not my roles"\. A second time within 14 days/);
+  assert.deepEqual(buttonIds(first).length, 1); // AI draft only
+
+  // Team answers, then the client complains again three days later.
+  await run(deps, [msg({ conversation: 'Sorry, fixing it' }, { jid, ts: TS + 600, key: { participant: '918888888888@s.whatsapp.net' } })]);
+  tick(3 * 86400_000);
+  await run(deps, [msg({ conversation: 'again wrong roles, please check' }, { jid, ts: TS + 3 * 86400 + 600 })]);
+  await flush();
+  const second = tags(discord).at(-1);
+  assert.match(second.content, /\*\*Job roles:\*\* Asha has said the roles are wrong 2 times in 14 days: "these jobs are not my roles" \(2 Nov\), "again wrong roles" \(5 Nov\)\. Please check the AI summary: https:\/\/ct\.example\/ai-summaries/);
+  assert.match(second.content, /Suggested Notes to AI: "Client wants Data Analyst roles, not Data Engineer \(said on WhatsApp, 5 Nov\)\."/);
+  const notesId = buttonIds(second).find((id) => id.startsWith('wa:notes:'));
+  assert.ok(notesId);
+
+  const patched = [];
+  const actions = createActionHandler({ db, patchOnboardingJob: async (req) => patched.push(req), now: () => NOW, logger: quiet });
+  assert.equal(await actions.handle({ type: 3, data: { custom_id: 'wa:draft:x' } }), null); // not ours
+  assert.match((await actions.handle(signalClick(notesId, ONBOARDING, PRANJAL))).body.data.content, /Only a CSM, team lead or admin/);
+  assert.match((await actions.handle(signalClick(notesId, '990000000000000001'))).body.data.content, /does not belong/);
+  const done = await actions.handle(signalClick(notesId));
+  assert.equal(done.body.data.flags, undefined); // visible to the channel
+  assert.match(done.body.data.content, new RegExp(`<@${CSM_CLICKER}> added to Notes to AI for \\*\\*Asha Rao\\*\\*`));
+  const profile = await db.collection('profiles').findOne({ email: 'asha@example.com' });
+  assert.equal(profile.aiNotes.text, 'Remote only.\nClient wants Data Analyst roles, not Data Engineer (said on WhatsApp, 5 Nov).');
+  assert.equal(profile.aiNotes.updatedBy, 'subhangi@flashfirehq.com (WhatsApp bot)');
+  assert.equal(profile.summaryStale, true);
+  assert.equal(await db.collection('wa_signals').countDocuments({ type: 'role_mismatch', status: 'open' }), 0); // count starts again
+  assert.match((await actions.handle(signalClick(notesId))).body.data.content, /Already added to Notes to AI by subhangi@flashfirehq\.com/);
+  assert.equal(patched.length, 0);
+});
+
+test('resume approved on WhatsApp gives a button that moves onboarding through the board code', async () => {
+  await ensureSignalIndexes(db);
+  await linkOnboarding();
+  await db.collection('onboardingjobs').updateOne({ clientEmail: 'asha@example.com' }, { $set: { status: 'resume_in_review' } });
+  await db.collection('tracking_portal_users').insertOne({ email: 'lead@flashfirehq.com', name: 'Lead', role: 'team_lead', isActive: true, discordUserId: CSM_CLICKER });
+  const ai = fakeClassifier([{ signals: [{ type: 'resume_approved', quote: 'Resume looks good, go ahead' }] }]);
+  const { deps, discord, flush } = taggingSetup({ signals: engineWith(ai) });
+  await run(deps, [msg({ conversation: 'Resume looks good, go ahead' }, { jid: '6031@g.us' })]);
+  await flush();
+  const tag = tags(discord).at(-1);
+  assert.match(tag.content, /\*\*Resume:\*\* Asha approved it on WhatsApp: "Resume looks good, go ahead"/);
+  const approveId = buttonIds(tag).find((id) => id.startsWith('wa:approve:'));
+  assert.ok(approveId);
+
+  const patched = [];
+  const job = await db.collection('onboardingjobs').findOne({ clientEmail: 'asha@example.com' });
+  const actions = createActionHandler({
+    db, now: () => NOW, logger: quiet,
+    patchOnboardingJob: async (req, res) => {
+      patched.push(req);
+      await db.collection('onboardingjobs').updateOne({ _id: job._id }, { $set: { status: 'resume_approved' } });
+      return res.status(200).json({ ok: true });
+    },
+  });
+  const done = await actions.handle(signalClick(approveId));
+  assert.match(done.body.data.content, /marked the resume approved for \*\*Asha Rao\*\*/);
+  assert.deepEqual(patched[0].params, { id: String(job._id) });
+  assert.deepEqual(patched[0].body, { status: 'resume_approved' });
+  assert.deepEqual(patched[0].user, { email: 'lead@flashfirehq.com', name: 'Lead', role: 'team_lead', roles: [] });
+  assert.match((await actions.handle(signalClick(approveId))).body.data.content, /Already handled/);
+
+  // A refusal from the board is shown, nothing is marked.
+  await db.collection('onboardingjobs').updateOne({ _id: job._id }, { $set: { status: 'resume_draft_done' } });
+  await db.collection('wa_signals').updateMany({}, { $set: { status: 'open' } });
+  const refusing = createActionHandler({ db, logger: quiet, patchOnboardingJob: async (req, res) => res.status(400).json({ error: 'Invalid status transition' }) });
+  assert.match((await refusing.handle(signalClick(approveId))).body.data.content, /refused the change: Invalid status transition/);
+  assert.equal((await db.collection('wa_signals').findOne({ type: 'resume_approved' })).status, 'open');
+});
+
+test('a complaint skips the quiet window and the cooldown, and tags the CSM and Pranjal together', async () => {
+  await ensureSignalIndexes(db);
+  await linkOnboarding();
+  const ai = fakeClassifier([
+    { signals: [{ type: 'no_applications', quote: 'when will you apply' }] },
+    { signals: [{ type: 'unhappy', quote: 'I want a refund' }] },
+  ]);
+  await db.collection('jobdbs').insertOne({ userID: 'asha@example.com', currentStatus: 'applied', appliedDate: '1/11/2026, 3:00:00 pm' });
+  const { deps, discord, flush, tick } = taggingSetup({ signals: engineWith(ai) });
+  const jid = '6032@g.us';
+  await run(deps, [msg({ conversation: 'when will you apply for me?' }, { jid })]);
+  await flush();
+  assert.match(tags(discord).at(-1).content, /\*\*Applications:\*\* 1 applied in the last 7 days, 1 in total\. Client: "when will you apply"/);
+
+  tick(60_000); // inside the 30 minute cooldown
+  await run(deps, [msg({ conversation: 'This is useless, I want a refund' }, { jid, ts: TS + 360 })]);
+  assert.equal(await deps.notifier.sendDuePings(), 1, errors.join('; ')); // no 5 minute wait
+  const urgent = tags(discord).at(-1);
+  assert.ok(urgent.content.startsWith(`<@${SUBHANGI}> <@${PRANJAL}> please reply to this client on WhatsApp now.`));
+  assert.match(urgent.content, /\*\*Unhappy client:\*\* "I want a refund"/);
+  assert.deepEqual(urgent.allowedUserIds, [SUBHANGI, PRANJAL]);
+
+  // A second complaint right away waits like any message: one urgent tag per cooldown.
+  tick(60_000);
+  await run(deps, [msg({ conversation: 'refund please' }, { jid })]);
+  assert.equal(await deps.notifier.sendDuePings(), 0);
+});
+
+test('with no OpenAI key or a classifier error the plain tag still goes out', async () => {
+  const broken = (clock) => createSignalEngine({
+    db, apiKey: 'sk', now: clock, logger: quiet,
+    fetchImpl: async () => ({ ok: false, status: 500, json: async () => ({ error: { message: 'down' } }) }),
+  });
+  const { deps, discord, flush } = taggingSetup({ signals: broken });
+  await run(deps, [msg({ conversation: 'hello' }, { jid: '6033@g.us' })]);
+  await flush();
+  const tag = tags(discord).at(-1);
+  assert.equal(tag.content.split('\n').length, 1);
+  assert.equal(buttonIds(tag).length, 1);
+  const noKey = createSignalEngine({ db, apiKey: '', logger: quiet });
+  assert.equal(await noKey.analyze({ jid: '6033@g.us' }, NOW), null);
 });
 
 // ── Client messages only: team detected by group membership ──
