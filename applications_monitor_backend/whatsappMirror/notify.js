@@ -14,6 +14,10 @@
  */
 
 import { resolveCsmDiscordId } from '../discordBot/csmMatch.js';
+import { DRAFT_PREFIX, tagButtons } from './buttons.js';
+import { URGENT_RE, dayLabel } from './signals.js';
+
+export { DRAFT_PREFIX };
 
 export const DEFAULT_WATCHERS = ['ajrocks5711', 'adit89917', 'pranjal_2001', 'pranav_112299'];
 /** CSMs never tagged for WhatsApp (no WhatsApp access). Their clients' pings go to the reply pings instead. */
@@ -28,8 +32,6 @@ export const DEFAULT_PING_COOLDOWN_MS = 30 * 60_000;
 export const DEFAULT_PING_DELAY_MS = 5 * 60_000;
 /** A client who keeps writing is still answered: tag at most this long after the burst began. */
 export const DEFAULT_PING_MAX_DELAY_MS = 15 * 60_000;
-/** custom_id of the "AI draft" button: wa:draft:<wa_groups _id>. */
-export const DRAFT_PREFIX = 'wa:draft:';
 
 const MEMBER_TTL_MS = 30 * 60_000;
 /** How long to wait before retrying a setup that could not resolve everyone. */
@@ -94,7 +96,7 @@ export function managerHandle(managerName, managers) {
 const mention = (id) => `<@${id}>`;
 
 export function draftButton(groupId) {
-  return [{ type: 1, components: [{ type: 2, style: 2, label: 'AI draft', custom_id: `${DRAFT_PREFIX}${groupId}` }] }];
+  return tagButtons({ groupId });
 }
 const userNumber = (jid) => String(jid || '').split('@')[0].split(':')[0].replace(/\D/g, '');
 
@@ -102,9 +104,10 @@ const userNumber = (jid) => String(jid || '').split('@')[0].split(':')[0].replac
  * @param {{db: object, discord: object, logger?: Console, now?: () => number, config: {
  *   guildId: string, watchers?: string[], replyPings?: string[], managers?: Array<{key: string, handle: string}>,
  *   teamNumbers?: string[], pingCooldownMs?: number, pingDelayMs?: number, pingMaxDelayMs?: number,
- *   excluded?: string[], draftButton?: boolean}}} deps
+ *   excluded?: string[], draftButton?: boolean, appUrl?: string},
+ *   signals?: ReturnType<typeof import('./signals.js').createSignalEngine>}} deps
  */
-export function createNotifier({ db, discord, logger = console, now = () => Date.now(), config }) {
+export function createNotifier({ db, discord, logger = console, now = () => Date.now(), config, signals = null }) {
   const watchers = config.watchers || DEFAULT_WATCHERS;
   const replyPings = config.replyPings || DEFAULT_REPLY_PINGS;
   const managers = config.managers || DEFAULT_MANAGERS;
@@ -114,6 +117,7 @@ export function createNotifier({ db, discord, logger = console, now = () => Date
   const delayMs = config.pingDelayMs ?? DEFAULT_PING_DELAY_MS;
   const maxDelayMs = Math.max(delayMs, config.pingMaxDelayMs ?? DEFAULT_PING_MAX_DELAY_MS);
   const withButton = config.draftButton !== false;
+  const appUrl = String(config.appUrl || 'https://dashboardtracking.vercel.app').replace(/\/+$/, '');
   // Changing who is watched re-runs the setup on every channel, once.
   const version = JSON.stringify([watchers, managers]);
   const groups = () => db.collection('wa_groups');
@@ -227,50 +231,124 @@ export function createNotifier({ db, discord, logger = console, now = () => Date
    * pending tag. A client message schedules the tag (sent by sendDuePings), pushing it back while
    * the client keeps writing, never past maxDelayMs after the first message of the burst.
    */
-  async function onMessage(msg, groupDoc, discordMessageId, { team = false } = {}) {
+  async function onMessage(msg, groupDoc, discordMessageId, { team = false, text = '' } = {}) {
     if (!groupDoc?.jid) return;
     const at = now();
     if (team || isTeam(msg)) {
       if (groupDoc.awaitingReplySince || groupDoc.pingDueAt) {
         await groups().updateOne(
           { jid: groupDoc.jid },
-          { $set: { awaitingReplySince: null }, $unset: { pingDueAt: '', pingBurstAt: '', pingMessageId: '' } },
+          { $set: { awaitingReplySince: null }, $unset: { pingDueAt: '', pingBurstAt: '', pingMessageId: '', pingUrgent: '' } },
         );
       }
       return;
     }
     if (!groupDoc.discordChannelId) return;
     const lastPing = groupDoc.lastPingAt ? new Date(groupDoc.lastPingAt).getTime() : 0;
-    if (groupDoc.awaitingReplySince && at - lastPing < cooldownMs) return;
+    // A complaint or refund talk is tagged now, skipping the quiet window and, once per cooldown, the cooldown too.
+    const lastUrgent = groupDoc.lastUrgentPingAt ? new Date(groupDoc.lastUrgentPingAt).getTime() : 0;
+    const urgent = Boolean(signals) && URGENT_RE.test(String(text || '')) && at - lastUrgent >= cooldownMs;
+    if (!urgent && groupDoc.awaitingReplySince && at - lastPing < cooldownMs) return;
 
     const burstAt = groupDoc.pingDueAt && groupDoc.pingBurstAt ? new Date(groupDoc.pingBurstAt).getTime() : at;
-    const set = { pingDueAt: new Date(Math.min(at + delayMs, burstAt + maxDelayMs)) };
+    const set = { pingDueAt: new Date(urgent ? at : Math.min(at + delayMs, burstAt + maxDelayMs)) };
     if (burstAt === at) Object.assign(set, { pingBurstAt: new Date(at), pingMessageId: discordMessageId || null });
+    if (urgent) set.pingUrgent = true;
     await groups().updateOne({ jid: groupDoc.jid }, { $set: set });
   }
 
+  /** Client text inside a tag: one line, no mentions or code fences, clipped. */
+  const quoted = (q) => `"${String(q || '').replace(/\s+/g, ' ').replace(/@/g, '@\u200b').replace(/<(?=[@#&])/g, '<\u200b').replace(/[`*_~|]/g, '').slice(0, 200)}"`;
+  const RESUME_APPROVABLE = ['resume_in_progress', 'resume_draft_done', 'resume_in_review'];
+
+  /**
+   * Extra lines (and buttons) from what the client said in this burst. Empty without a signal engine.
+   */
+  async function signalLines(group, smart) {
+    const lines = [];
+    const mentions = [];
+    let notesSignalId = null;
+    let approveSignalId = null;
+    let urgent = false;
+    const facts = smart?.facts || {};
+    const who = facts.name ? facts.name.split(' ')[0] : 'The client';
+    for (const s of smart?.signals || []) {
+      const d = s.details || {};
+      if (s.type === 'role_mismatch') {
+        if (smart.roleAlert) {
+          const said = smart.roleHistory.map((r) => `${quoted(r.quote)} (${dayLabel(r.at)})`).join(', ');
+          lines.push(`**Job roles:** ${who} has said the roles are wrong ${smart.roleHistory.length} times in 14 days: ${said}. Please check the AI summary: ${appUrl}/ai-summaries`);
+          if (s.note) {
+            lines.push(`Suggested Notes to AI: ${quoted(s.note)}`);
+            notesSignalId = String(s._id);
+          }
+        } else {
+          lines.push(`Job roles: ${who} says the roles are off: ${quoted(s.quote)}. A second time within 14 days flags the AI summary.`);
+        }
+      } else if (s.type === 'resume_approved') {
+        const status = facts.onboardingStatus;
+        if (status && RESUME_APPROVABLE.includes(status) && s.onboardingJobId) {
+          lines.push(`**Resume:** ${who} approved it on WhatsApp: ${quoted(s.quote)}`);
+          approveSignalId = String(s._id);
+        } else {
+          lines.push(`Resume: ${who} approved it on WhatsApp: ${quoted(s.quote)}${status ? ` (onboarding is already at ${status.replace(/_/g, ' ')})` : ''}`);
+        }
+      } else if (s.type === 'resume_changes') {
+        let maker = null;
+        if (facts.resumeMakerName) {
+          maker = resolveCsmDiscordId({ portalUser: null, members: await guildMembers(), fallbackName: facts.resumeMakerName }).userId;
+        }
+        if (maker) mentions.push(maker);
+        lines.push(`**Resume change:** ${quoted(s.quote)}${d.change ? ` (${d.change})` : ''}${maker ? ` ${mention(maker)}` : facts.resumeMakerName ? ` (resume maker: ${facts.resumeMakerName})` : ''}`);
+      } else if (s.type === 'interview_update') {
+        const extra = [d.company, d.date].filter(Boolean).join(', ');
+        lines.push(`**Interview:** ${quoted(s.quote)}${extra ? ` (${extra})` : ''}. Add it to the Interviews tab.`);
+      } else if (s.type === 'unhappy') {
+        urgent = true;
+        lines.push(`**Unhappy client:** ${quoted(s.quote)}`);
+      } else if (s.type === 'no_applications') {
+        const counts = Number.isFinite(facts.applied7d) ? `${facts.applied7d} applied in the last 7 days, ${facts.appliedTotal} in total` : 'counts not available';
+        lines.push(`**Applications:** ${counts}. Client: ${quoted(s.quote)}`);
+      }
+    }
+    return { lines, mentions, notesSignalId, approveSignalId, urgent };
+  }
+
   /** Posts the tag for one group whose quiet window is over. */
-  async function sendPing(group, burstAt, discordMessageId) {
+  async function sendPing(group, burstAt, discordMessageId, { urgent = false } = {}) {
+    let smart = null;
+    if (signals) {
+      try {
+        smart = await signals.analyze(group, burstAt);
+      } catch (err) {
+        logger.error(`[whatsapp] signals failed (${group.jid}): ${safeError(err)}`);
+      }
+    }
+    const extra = await signalLines(group, smart);
     const manager = await managerId(group);
     const cc = (await resolveAll(replyPings)).ids.filter((id) => id !== manager.id);
-    const ids = [...new Set([manager.id, ...cc].filter(Boolean))];
     const link = discordMessageId ? ` https://discord.com/channels/${config.guildId}/${group.discordChannelId}/${discordMessageId}` : '';
     // With no CSM to tag, the reply pings are asked directly instead of being cc'd.
-    const lead = manager.id ? [manager.id] : cc;
-    const rest = manager.id ? cc : [];
-    const who = lead.length ? `${lead.map(mention).join(' ')} please` : 'Please';
+    // An unhappy client is everyone's problem: Pranjal leads with the CSM instead of being cc'd.
+    const escalate = extra.urgent;
+    const lead = manager.id ? [manager.id, ...(escalate ? cc : [])] : cc;
+    const rest = manager.id && !escalate ? cc : [];
+    const ids = [...new Set([...lead, ...rest, ...extra.mentions].filter(Boolean))];
+    const ask = escalate ? 'please reply to this client on WhatsApp now.' : 'please reply to this client on WhatsApp.';
+    const who = lead.length ? `${lead.map(mention).join(' ')} ${ask}` : `${ask[0].toUpperCase()}${ask.slice(1)}`;
     const ccLine = rest.length ? ` cc ${rest.map(mention).join(' ')}` : '';
     const note = manager.id || manager.excluded ? '' : `\n(CSM not found on Discord${manager.name ? `: ${manager.name}` : ''})`;
-    const content = `${who} reply to this client on WhatsApp.${ccLine}${link}${note}`;
-    await discord.postMessage(group.discordChannelId, {
-      content,
-      allowedUserIds: ids,
-      ...(withButton && group._id ? { components: draftButton(String(group._id)) } : {}),
+    const content = [`${who}${ccLine}${link}${note}`, ...extra.lines].join('\n').slice(0, 2000);
+    const components = tagButtons({
+      groupId: group._id ? String(group._id) : null,
+      draft: withButton,
+      notesSignalId: extra.notesSignalId,
+      approveSignalId: extra.approveSignalId,
     });
-    await groups().updateOne(
-      { jid: group.jid },
-      { $set: { lastPingAt: new Date(now()), awaitingReplySince: group.awaitingReplySince || new Date(burstAt) } },
-    );
+    await discord.postMessage(group.discordChannelId, { content, allowedUserIds: ids, ...(components ? { components } : {}) });
+    const set = { lastPingAt: new Date(now()), awaitingReplySince: group.awaitingReplySince || new Date(burstAt) };
+    if (urgent || escalate) set.lastUrgentPingAt = new Date(now());
+    await groups().updateOne({ jid: group.jid }, { $set: set });
   }
 
   /**
@@ -282,14 +360,14 @@ export function createNotifier({ db, discord, logger = console, now = () => Date
     for (;;) {
       const claimed = await groups().findOneAndUpdate(
         { pingDueAt: { $lte: new Date(now()) } },
-        { $unset: { pingDueAt: '', pingBurstAt: '', pingMessageId: '' } },
+        { $unset: { pingDueAt: '', pingBurstAt: '', pingMessageId: '', pingUrgent: '' } },
         { sort: { pingDueAt: 1 }, returnDocument: 'before' },
       );
       if (!claimed) return sent;
       if (!claimed.discordChannelId || claimed.enabled === false) continue;
       const burstAt = claimed.pingBurstAt ? new Date(claimed.pingBurstAt).getTime() : now();
       try {
-        await sendPing(claimed, burstAt, claimed.pingMessageId);
+        await sendPing(claimed, burstAt, claimed.pingMessageId, { urgent: Boolean(claimed.pingUrgent) });
         if (claimed.pingRetries) await groups().updateOne({ jid: claimed.jid }, { $unset: { pingRetries: '' } });
         sent++;
       } catch (err) {

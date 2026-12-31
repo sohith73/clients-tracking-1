@@ -437,7 +437,7 @@ async function mirrorOne(msg, parsed, deps) {
       $set: { status: attachment.error ? 'failed' : 'sent', discordMessageId: first?.id || null, ...(attachment.error ? { error: attachment.error } : {}) },
     });
     await groups.updateOne({ jid }, { $inc: { messages: 1 }, $set: { lastMessageAt: at, lastError: attachment.error || null } });
-    await notify('reply ping', async (n) => n.onMessage(msg, await groups.findOne({ jid }), first?.id));
+    await notify('reply ping', async (n) => n.onMessage(msg, await groups.findOne({ jid }), first?.id, { text: parsed.text }));
   } catch (err) {
     const error = safeError(err);
     deps.logger.error(`[whatsapp] mirror failed (${jid} ${msg.key.id}): ${error}`);
