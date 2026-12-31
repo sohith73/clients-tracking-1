@@ -88,6 +88,19 @@ test('linked resume posts nothing', async () => {
   assert.ok(!JSON.stringify(r).includes('https://r/1'));
 });
 
+test('a resume in review or approved is not reminded, even without a resume link', async () => {
+  for (const status of ['resume_in_review', 'resume_approved']) {
+    const { deps, calls } = makeDeps([client('u1', { job: { clientNumber: 5, status, csmName: 'Sam Lee' } })]);
+    const r = await runOnboardingSweep({ deps, config: cfg(), now: NOW });
+    assert.equal(calls.post.length, 0, status);
+    assert.equal(r.skippedLinked, 1, status);
+  }
+  // A draft that has not gone to the client yet still gets the reminder.
+  const { deps, calls } = makeDeps([client('u1', { job: { clientNumber: 5, status: 'resume_draft_done', csmName: 'Sam Lee' } })]);
+  await runOnboardingSweep({ deps, config: cfg(), now: NOW });
+  assert.ok(calls.post[0].body.content.includes('Resume not made for **Client u1**'));
+});
+
 test('unlinked resume posts one message with button and CSM mention', async () => {
   const { deps, calls } = makeDeps([client('u1')]);
   const r = await runOnboardingSweep({ deps, config: cfg(), now: NOW });

@@ -31,7 +31,7 @@
  * Dry run never claims or marks anything and never calls a Discord write
  * method. It only collects `plan`.
  */
-import { isLinkedInDone, isCoverLetterDone, isNewClient, isResumeLinked, planNeeds } from './needs.js';
+import { isLinkedInDone, isCoverLetterDone, isNewClient, isResumeDone, planNeeds } from './needs.js';
 import {
   buildFollowUpMessage,
   buildResumeMessage,
@@ -173,9 +173,9 @@ export async function runOnboardingSweep({ deps, config, now = new Date() }) {
   const work = candidates.map((c) => {
     const needs = planNeeds(c.user.planType);
     const pending = [];
-    if (isResumeLinked(c.user)) {
+    if (isResumeDone(c.user, c.onboardingJob)) {
       summary.skippedLinked++;
-      // Sequential: LinkedIn and cover letter only after the resume is linked.
+      // Sequential: LinkedIn and cover letter only after the resume is linked or in review.
       if (needs.linkedin && !isLinkedInDone(c.user, c.onboardingJob)) pending.push('linkedin');
       if (needs.coverLetter && !isCoverLetterDone(c.user, c.onboardingJob)) pending.push('coverLetter');
     } else {
