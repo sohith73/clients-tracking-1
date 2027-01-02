@@ -98,7 +98,7 @@ import {
 } from './utils/notificationsLog.js';
 import { createWorkTimeHandler } from './utils/operatorWorkTime.js';
 import { createInterviewHandler, createLeftHandler } from './utils/interviewPerformance.js';
-import { appliedDatePatterns, performancePipeline } from './utils/operatorPerformance.js';
+import { appliedDatePatterns, loadPerformance } from './utils/operatorPerformance.js';
 import { parseClientMailsQuery, loadClientMailsOverview, relayAutoReject, isClientEmail } from './utils/clientMails.js';
 import { fetchAiResumeOverview, fetchAiResumeConfig, saveAiResumeConfig } from './utils/aiResumeProxy.js';
 import { OnboardingJobModel } from './OnboardingJobModel.js';
@@ -7542,7 +7542,7 @@ const getOperationsPerformanceReport = async (req, res) => {
     }
 
     // Only complete applications count; see utils/operatorPerformance.js.
-    const results = await JobModel.aggregate(performancePipeline({ operatorEmails, datePatterns })).allowDiskUse(true);
+    const results = await loadPerformance(mongoose.connection.db, { operatorEmails, datePatterns });
     const performanceMap = {};
     const incompleteMap = {};
     results.forEach(r => {

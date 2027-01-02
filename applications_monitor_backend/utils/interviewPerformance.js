@@ -24,7 +24,7 @@
 
 import { OUTCOME_MATCH, outcomeKeyStages, normalizeCompany, normalizeJobTitle } from './mailOutcomes.js';
 import { applierFromTimeline, makeOperatorResolver, isCountedStatus } from './operatorWorkTime.js';
-import { appliedDatePatterns, performancePipeline } from './operatorPerformance.js';
+import { appliedDatePatterns, loadPerformance } from './operatorPerformance.js';
 
 export const MAX_RANGE_DAYS = 92;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -273,7 +273,7 @@ export async function loadAppliedCounts(db, emails, { from, to }) {
   if (!emails.length) return {};
   // Noon UTC keeps getDate() on the same calendar day in any server time zone.
   const datePatterns = appliedDatePatterns(new Date(`${from}T12:00:00Z`), new Date(`${to}T12:00:00Z`));
-  const out = await db.collection('jobdbs').aggregate(performancePipeline({ operatorEmails: emails, datePatterns }), { allowDiskUse: true }).toArray();
+  const out = await loadPerformance(db, { operatorEmails: emails, datePatterns });
   const applied = {};
   for (const r of out) {
     const email = String(r.operatorEmail || '').toLowerCase();

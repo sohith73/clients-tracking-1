@@ -283,7 +283,7 @@ export default function OperatorsPerformanceReport() {
                 </div>
                 <div className="mt-4 p-3 bg-blue-50 border border-blue-200 rounded-lg">
                   <p className="text-xs text-blue-800">
-                    <strong>Note:</strong> Tiers and incentives use complete applications in the selected date range. Incomplete applications are not counted. Below {INCENTIVE_TIERS[INCENTIVE_TIERS.length - 1].min.toLocaleString()} it is stipend only.
+                    <strong>Note:</strong> Tiers and incentives use complete applications in the selected date range. An application is complete when the resume was downloaded from the job card, or when it was applied with the FlashFire Auto Apply extension. Incomplete applications are not counted. Below {INCENTIVE_TIERS[INCENTIVE_TIERS.length - 1].min.toLocaleString()} it is stipend only.
                   </p>
                 </div>
               </div>
