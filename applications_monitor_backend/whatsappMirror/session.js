@@ -289,6 +289,18 @@ export function createSession({ enabled, configError = null, authStore, lock, ma
       lockRetryTimer.unref?.();
     },
 
+    /** Sends a text message from the linked number. Only works on the instance that holds the open socket. */
+    async sendText(jid, text) {
+      assertUsable();
+      const current = sock;
+      if (!current || state !== 'open') {
+        throw new MirrorError(503, lockHolder ? 'WhatsApp is connected on another server instance' : 'WhatsApp is not connected');
+      }
+      const sent = await current.sendMessage(jid, { text });
+      lastEventAt = new Date(now());
+      return { id: sent?.key?.id || null };
+    },
+
     async requestPairingCode(phone) {
       assertUsable();
       const current = sock;

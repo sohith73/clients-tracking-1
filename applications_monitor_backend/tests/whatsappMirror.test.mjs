@@ -349,6 +349,8 @@ function fakeSocket() {
     end: async () => { sock.ended = true; },
     logout: async () => {},
     requestPairingCode: async () => 'ABCD1234',
+    sent: [],
+    sendMessage: async (jid, content) => { sock.sent.push({ jid, content }); return { key: { id: `OUT${sock.sent.length}` } }; },
   };
   return sock;
 }
@@ -398,6 +400,18 @@ test('session: QR, pairing code, open, then conflicting connect is 409', async (
   await assert.rejects(session.connect(), { status: 409 });
   await session.close();
   assert.equal(await db.collection('wa_locks').countDocuments(), 0);
+});
+
+test('session: sendText works only on an open socket', async () => {
+  const { session, sockets } = makeSession();
+  await session.connect();
+  await assert.rejects(session.sendText('1@g.us', 'hi'), { status: 503, message: 'WhatsApp is not connected' });
+  sockets[0].ev.emit('connection.update', { connection: 'open' });
+  await tick();
+  assert.deepEqual(await session.sendText('1@g.us', 'hi'), { id: 'OUT1' });
+  assert.deepEqual(sockets[0].sent, [{ jid: '1@g.us', content: { text: 'hi' } }]);
+  await session.close();
+  await assert.rejects(session.sendText('1@g.us', 'hi'), { status: 503 });
 });
 
 test('session: logged out clears the stored session, replaced does not reconnect', async () => {

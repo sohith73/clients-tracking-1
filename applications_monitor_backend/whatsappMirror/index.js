@@ -161,6 +161,18 @@ function getSession() {
 
 export const whatsappRouter = createWhatsappRouter({ getSession, getDb, getGuildId });
 
+/** What the Claude connector (mcp/) needs from the mirror: connection status and sending text. */
+export const whatsappBridge = {
+  status: () => {
+    try {
+      return getSession().getStatus();
+    } catch (err) {
+      return { state: 'error', lastError: String(err?.message || err).slice(0, 200) };
+    }
+  },
+  sendText: (jid, text) => getSession().sendText(jid, text),
+};
+
 /**
  * Handles the "AI draft" button. Pass to registerDiscordRoutes as extraInteractions.
  * Returns null for any other click, so the onboarding bot keeps its own buttons.

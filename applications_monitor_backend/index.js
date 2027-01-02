@@ -1,5 +1,6 @@
 import { attendanceRouter } from './attendance/router.js';
-import { whatsappRouter, startWhatsappMirror, closeWhatsappMirror, handleWhatsappInteraction } from './whatsappMirror/index.js';
+import { whatsappRouter, whatsappBridge, startWhatsappMirror, closeWhatsappMirror, handleWhatsappInteraction } from './whatsappMirror/index.js';
+import { createMcpRouter } from './mcp/router.js';
 import express from 'express';
 import Stripe from 'stripe';
 import { registerDiscordRoutes } from './discordBot/discordRoutes.js';
@@ -506,6 +507,17 @@ const allowedOrigins = [
   // Additional origins from environment variable
   ...(process.env.ALLOWED_ORIGINS?.split(",") || [])
 ];
+
+// Claude connector (remote MCP). Mounted before CORS: Claude calls from its own servers, and the
+// bearer key, not the Origin header, is what protects it. See docs/claude-whatsapp-connector.md.
+app.use('/mcp', express.json({ limit: '1mb' }), createMcpRouter({
+  getDb: () => mongoose.connection.db,
+  whatsapp: whatsappBridge,
+  config: {
+    sendEnabled: process.env.WHATSAPP_MCP_SEND !== 'false',
+    sendsPerHour: Number(process.env.WHATSAPP_MCP_SENDS_PER_HOUR) || undefined,
+  },
+}));
 
 app.use(
   cors({
